@@ -58,15 +58,21 @@ try {
   );
 
   // output is undefined when the reply wasn't valid JSON, so check its shape.
-  const problem = (findings.output as { problems?: Array<{ summary?: unknown }> } | undefined)?.problems?.[0];
-  if (typeof problem?.summary !== "string") throw new Error("Claude didn't return a problem.");
-  console.log("Claude found:", JSON.stringify(findings.output, null, 2));
+  const problems = (findings.output as { problems?: unknown } | undefined)?.problems;
+  if (!Array.isArray(problems)) throw new Error("Claude's reply didn't match the schema.");
+  const summary = (problems[0] as { summary?: unknown } | undefined)?.summary;
 
-  // 2. Handoff: export the conversation and seed a thread on the other runtime.
-  const transcript = await first.export();
-  const second = await codex.startThread({ cwd, effort: "low", access: "read-only", seed: transcript });
-  await finish(second.run(`Say how you would fix this problem from the list above: ${problem.summary}`), true);
-  console.log();
+  if (typeof summary !== "string") {
+    console.log("Claude found no problems, so there's nothing to hand off.");
+  } else {
+    console.log("Claude found:", JSON.stringify(problems, null, 2));
+
+    // 2. Handoff: export the conversation and seed a thread on the other runtime.
+    const transcript = await first.export();
+    const second = await codex.startThread({ cwd, effort: "low", access: "read-only", seed: transcript });
+    await finish(second.run(`Say how you would fix this problem from the list above: ${summary}`), true);
+    console.log();
+  }
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;

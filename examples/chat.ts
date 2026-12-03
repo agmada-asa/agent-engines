@@ -28,18 +28,17 @@ let running: Turn | undefined;
 let asking: AbortController | undefined;
 let closed = false;
 
+function stopTurn(): void {
+  asking?.abort();
+  running?.interrupt().catch((error) => console.error(`\nCouldn't stop the turn: ${error}`));
+}
+
 // Ctrl+C during a turn stops it and drops any question it was waiting on.
-rl.on("SIGINT", () => {
-  if (running) {
-    asking?.abort();
-    void running.interrupt();
-  } else {
-    rl.close();
-  }
-});
+// Ctrl+D also stops it, then quits.
+rl.on("SIGINT", () => (running ? stopTurn() : rl.close()));
 rl.on("close", () => {
   closed = true;
-  asking?.abort();
+  stopTurn();
 });
 
 async function ask(prompt: string): Promise<string | undefined> {
@@ -54,18 +53,27 @@ async function ask(prompt: string): Promise<string | undefined> {
   }
 }
 
-const choices: Record<string, ApprovalDecision> = { y: "allow", yes: "allow", a: "allow-session", always: "allow-session", n: "deny", no: "deny" };
+// The words that pick each decision, and its label in the prompt.
+const choices: Array<[ApprovalDecision, string[], string]> = [
+  ["allow", ["y", "yes"], "[y]es"],
+  ["allow-session", ["a", "always"], "[a]lways"],
+  ["deny", ["n", "no"], "[n]o"],
+  ["cancel", ["c", "cancel"], "[c]ancel"],
+];
 
 // Approvals and questions wait until respond() is called, so the turn pauses
 // here until you answer. One left unanswered is cancelled when the turn ends.
 async function answer(request: AgentRequest): Promise<void> {
   switch (request.kind) {
     case "approval": {
+      // Offer only what this request allows (Codex says; otherwise the first three).
+      const offered = choices.filter(([d]) => (request.decisions ?? ["allow", "allow-session", "deny"]).includes(d));
+      const prompt = `\nAllow ${request.action}: ${request.command ?? request.title}? ${offered.map(([, , label]) => label).join(" / ")} `;
       let decision: ApprovalDecision | undefined;
       while (!decision) {
-        const reply = await ask(`\nAllow ${request.action}: ${request.command ?? request.title}? [y]es / [a]lways / [n]o `);
+        const reply = await ask(prompt);
         if (reply === undefined) return;
-        decision = choices[reply.trim().toLowerCase()];
+        decision = offered.find(([, words]) => words.includes(reply.trim().toLowerCase()))?.[0];
       }
       await request.respond({ decision });
       break;

@@ -26,7 +26,7 @@
     // leaves the browser on its own. Every call sends it back.
     const token = location.hash.slice(1);
     const log = document.getElementById("log");
-    const labels = { "allow": "Allow", "allow-session": "Always allow", "deny": "Deny" };
+    const labels = { "allow": "Allow", "allow-session": "Always allow", "deny": "Deny", "cancel": "Cancel" };
     let reply = null;
 
     function add(className, text) {
@@ -60,7 +60,7 @@
       box.append(Object.assign(document.createElement("div"), { textContent: lines.join("\n") }));
       const details = [
         event.plan,
-        ...(event.changes ?? []).map((c) => `${c.kind} ${c.path}\n${c.diff ?? ""}`),
+        ...(event.changes ?? []).map((c) => `${c.kind} ${c.path}${c.movedTo ? ` → ${c.movedTo}` : ""}\n${c.diff ?? ""}`),
         event.input === undefined ? undefined : JSON.stringify(event.input, null, 2),
       ].filter(Boolean);
       for (const text of details) box.append(Object.assign(document.createElement("pre"), { textContent: text }));
@@ -84,18 +84,25 @@
       else if (event.type === "tool") { add("tool", `[${event.name}]`); reply = null; }
       else if (event.type === "files") add("tool", `changed ${event.paths.join(", ")}`);
       else if (event.type === "approval") approval(event);
+      else if (event.type === "pending") {
+        // Sent on every (re)connect: replace the cards with what's still waiting.
+        for (const box of log.querySelectorAll(".approval")) box.remove();
+        event.approvals.forEach(approval);
+      }
       else if (event.type === "resolved") document.getElementById(`request-${event.id}`)?.remove();
       else if (event.type === "done") { if (event.error) add("error", event.error); reply = null; }
     };
 
     document.getElementById("send").onsubmit = async (e) => {
       e.preventDefault();
+      // Show the message first: the reply can start streaming before the POST returns.
       const input = document.getElementById("text");
-      const response = await post("/messages", { text: input.value });
-      if (!response.ok) return add("error", await response.text());
-      add("", `> ${input.value}`);
-      reply = null;
+      const text = input.value;
       input.value = "";
+      add("", `> ${text}`);
+      reply = null;
+      const response = await post("/messages", { text });
+      if (!response.ok) add("error", `Not sent: ${await response.text()}`);
     };
   </script>
 </body>

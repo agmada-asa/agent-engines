@@ -45,7 +45,11 @@ function broadcast(data: unknown): void {
 // What the page needs to decide on an approval. Requests also carry respond()
 // and the runtime's raw message, which stay on the server.
 function describe(r: ApprovalRequest): unknown {
-  const decisions = (r.decisions ?? ["allow", "allow-session", "deny"]).filter((d) => d !== "cancel");
+  // The decisions this request allows (Codex says; otherwise the plain three).
+  // Cancel is left out unless it's the only one, so a request always has a button.
+  const offered = r.decisions ?? ["allow", "allow-session", "deny"];
+  const withoutCancel = offered.filter((d) => d !== "cancel");
+  const decisions = withoutCancel.length ? withoutCancel : offered;
   return {
     type: "approval",
     id: r.id,
@@ -56,7 +60,7 @@ function describe(r: ApprovalRequest): unknown {
     reason: r.reason,
     network: r.network?.host,
     plan: r.plan,
-    changes: r.changes?.map((c) => ({ path: c.path, kind: c.kind, diff: c.diff })),
+    changes: r.changes?.map((c) => ({ path: c.path, movedTo: c.movedTo, kind: c.kind, diff: c.diff })),
     // Claude's file edits come with the tool's input (path and new text) rather than a diff.
     input: r.changes || r.command ? undefined : r.input,
     decisions,
@@ -116,18 +120,28 @@ class HttpError extends Error {
   }
 }
 
-async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  if (!req.headers["content-type"]?.startsWith("application/json")) throw new HttpError(415, "Send JSON.");
-  let raw = "";
-  for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > 64_000) throw new HttpError(413, "Too large.");
-  }
-  try {
-    const body = JSON.parse(raw);
-    if (body && typeof body === "object" && !Array.isArray(body)) return body;
-  } catch {}
-  throw new HttpError(400, "Send a JSON object.");
+// Reads the whole body, keeping at most 64 kB, so the reply is always sent on
+// an intact connection, whatever the client sent.
+function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const type = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= 64_000) chunks.push(chunk);
+    });
+    req.on("error", reject);
+    req.on("end", () => {
+      if (type !== "application/json") return reject(new HttpError(415, "Send JSON."));
+      if (size > 64_000) return reject(new HttpError(413, "Too large."));
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (body && typeof body === "object" && !Array.isArray(body)) return resolve(body);
+      } catch {}
+      reject(new HttpError(400, "Send a JSON object."));
+    });
+  });
 }
 
 function allowed(req: IncomingMessage, url: URL): boolean {
@@ -152,7 +166,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     res.flushHeaders();
     browsers.add(res);
     req.on("close", () => browsers.delete(res));
-    for (const { shown } of pending.values()) sendTo(res, shown);
+    // Everything still waiting, so a page that reconnects shows exactly these.
+    sendTo(res, { type: "pending", approvals: [...pending.values()].map((p) => p.shown) });
     return;
   }
 

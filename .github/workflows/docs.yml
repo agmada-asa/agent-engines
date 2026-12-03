@@ -65,7 +65,8 @@ jobs:
           site="https://agmada-asa.github.io/agent-engines"
           check() {
             index=$(curl -fsS --max-time 20 "$site/llms.txt") || { echo "Couldn't fetch llms.txt."; return 1; }
-            urls=$(printf '%s\n' "$index" | grep -oE "$site/[^) ]+" | sort -u)
+            # Only the index entries ("- [Title](url)"), not links in the intro.
+            urls=$(printf '%s\n' "$index" | grep -E '^- \[' | grep -oE "\]\($site/[^)]+\)" | sed -e 's/^](//' -e 's/)$//' | sort -u)
             count=$(printf '%s\n' "$urls" | grep -c . || true)
             if [ "$count" -lt 10 ] || ! printf '%s\n' "$urls" | grep -q '/guide/agent-setup\.md$'; then
               echo "llms.txt lists $count pages; expected every docs page, including the agent setup guide."
@@ -73,8 +74,11 @@ jobs:
             fi
             failed=0
             for url in "$site/llms-full.txt" $urls; do
-              code=$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$url") || code="${code:-000}"
-              if [ "$code" != "200" ]; then echo "$code $url"; failed=1; fi
+              # A 200 counts only if the whole transfer finished too.
+              if ! code=$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$url") || [ "$code" != "200" ]; then
+                echo "${code:-000} $url"
+                failed=1
+              fi
             done
             [ "$failed" = 0 ] && echo "llms.txt and all $count pages it lists are served."
             return "$failed"

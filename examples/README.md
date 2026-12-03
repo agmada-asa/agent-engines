@@ -6,9 +6,9 @@ Small apps that run, each in one file you can copy. They use your own Codex and 
 | --- | --- |
 | [chat.ts](chat.ts) | A terminal chat with any runtime. Streams the reply, shows tool calls, and asks you in the terminal whenever the runtime asks for an approval or has a question. |
 | [web-ui/](web-ui/server.ts) | A browser page for one agent: Server-Sent Events for the stream, and the approvals the runtime asks for shown with their command or diff and buttons to answer. Plain `node:http`, so it moves to any framework. Local only, with a token printed at start. |
+| [handoff.ts](handoff.ts) | Structured output on Claude, then the same conversation carried on by Codex. |
 
 What needs an approval is the runtime's call, not the example's. With `access: "ask"`, Claude asks before edits and commands, while Codex still edits files inside the workspace without asking. See [access levels](../docs/reference/thread-options.md#access-levels).
-| [handoff.ts](handoff.ts) | Structured output on Claude, then the same conversation carried on by Codex. |
 
 ## Running them
 
