@@ -63,13 +63,24 @@ jobs:
       - name: Every URL in llms.txt answers 200
         run: |
           site="https://agmada-asa.github.io/agent-engines"
-          for attempt in 1 2 3 4 5 6; do
+          check() {
+            index=$(curl -fsS --max-time 20 "$site/llms.txt") || { echo "Couldn't fetch llms.txt."; return 1; }
+            urls=$(printf '%s\n' "$index" | grep -oE "$site/[^) ]+" | sort -u)
+            count=$(printf '%s\n' "$urls" | grep -c . || true)
+            if [ "$count" -lt 10 ] || ! printf '%s\n' "$urls" | grep -q '/guide/agent-setup\.md$'; then
+              echo "llms.txt lists $count pages; expected every docs page, including the agent setup guide."
+              return 1
+            fi
             failed=0
-            for url in "$site/llms.txt" "$site/llms-full.txt" $(curl -fsS "$site/llms.txt" | grep -oE 'https://[^)]+'); do
-              code=$(curl -s -o /dev/null -w '%{http_code}' "$url")
+            for url in "$site/llms-full.txt" $urls; do
+              code=$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$url") || code="${code:-000}"
               if [ "$code" != "200" ]; then echo "$code $url"; failed=1; fi
             done
-            [ "$failed" = 0 ] && echo "All llms.txt links are served." && exit 0
+            [ "$failed" = 0 ] && echo "llms.txt and all $count pages it lists are served."
+            return "$failed"
+          }
+          for attempt in 1 2 3 4 5 6; do
+            if check; then exit 0; fi
             echo "Attempt $attempt failed; retrying in 30 seconds."
             sleep 30
           done

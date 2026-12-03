@@ -61,9 +61,7 @@ await engine.close();
 '
 ```
 
-For an ACP agent, use `createEngine("acp", ACP_AGENTS.opencode)` (or `.gemini`, `.antigravity`) and import `ACP_AGENTS` too.
-
-`reason` says what to do next:
+`reason` says what to do next for Claude and Codex:
 
 | `reason` | What to do |
 | --- | --- |
@@ -73,6 +71,8 @@ For an ACP agent, use `createEngine("acp", ACP_AGENTS.opencode)` (or `.gemini`, 
 | `missing-executable` | The CLI isn't installed or isn't on `PATH`. See step 2. |
 | `unsupported-version` | The CLI is too old or too new for this version of agent-engines. Show the person `message`. |
 | `probe-failed` | Show the person `message`. |
+
+**ACP agents are different.** For `createEngine("acp", ACP_AGENTS.opencode)` (or `.gemini`, `.antigravity`; import `ACP_AGENTS` too), `availability()` only checks that the agent starts and answers the protocol handshake. It doesn't see the agent's sign-in or how it bills, and `requireSubscription` doesn't apply. Ask the person to sign in with the agent's own CLI (for example `opencode auth login`) and to say which provider and plan it should use. The test turn in step 5 is what shows the sign-in works.
 
 ### 5. Run a test turn
 
@@ -84,14 +84,23 @@ import { createEngine } from "agent-engines";
 const engine = createEngine("claude");
 const thread = await engine.startThread({ cwd: "/tmp/agent-engines-check", model: "haiku", effort: "low", access: "read-only" });
 const turn = thread.run("Reply with the word ready.");
-for await (const event of turn) if (event.type === "text.delta") process.stdout.write(event.delta);
+for await (const event of turn) {
+  if (event.type === "text.delta") process.stdout.write(event.delta);
+  if (event.type === "request") {
+    // Decline anything the agent asks, so the turn never waits on an answer.
+    const r = event.request;
+    if (r.kind === "approval") await r.respond({ decision: "deny" });
+    else if (r.kind === "question") await r.respond({});
+    else await r.respond({ action: "decline" });
+  }
+}
 const result = await turn.result;
 console.log("\n", result.status, result.error ?? "");
 await engine.close();
 '
 ```
 
-For Codex, leave out `model` to use the account's default, or pick one from `await engine.models()`. This spends a little of the person's plan, so say so before running it.
+For Codex or an ACP agent, swap the `createEngine` call and leave out `model` to use the default, or pick one from `await engine.models()`. This spends a little of the person's plan, so say so before running it.
 
 ### 6. Wire it into the app
 

@@ -11,7 +11,7 @@ agent-engines runs Codex, Claude and Agent Client Protocol agents from a Node ap
 
 Read these before guessing at an API. Prefer the copy in `node_modules`, which matches the installed version.
 
-- `node_modules/agent-engines/docs/`: the full docs as Markdown (`guide/`, `runtimes/`, `reference/`). Links like `/guide/events` mean `docs/guide/events.md`.
+- `node_modules/agent-engines/docs/`: the user docs as Markdown (`guide/`, `runtimes/`, `reference/`). Links like `/guide/events` mean `docs/guide/events.md`.
 - `node_modules/agent-engines/dist/*.d.ts`: every type, with doc comments. `types.d.ts` has `AgentEvent`, `ThreadOptions` and the request types.
 - `node_modules/agent-engines/examples/`: a terminal chat, a web UI with approval buttons, and a Claude-to-Codex handoff.
 - Online: https://agmada-asa.github.io/agent-engines/llms-full.txt (all docs in one file).
@@ -22,8 +22,8 @@ Follow https://agmada-asa.github.io/agent-engines/guide/agent-setup.md (also `do
 
 Leave these to the person, and ask:
 
-- Signing in. Tell them to run `claude` then `/login`, or `codex login`.
-- Allowing API keys (`requireSubscription: false`). The default refuses them so turns aren't billed per token.
+- Signing in. Tell them to run `claude` then `/login`, or `codex login`. ACP agents sign in through their own CLI, and their `availability()` only checks that the agent starts, so a test turn is what proves it.
+- Allowing API keys on Claude or Codex (`requireSubscription: false`). The default refuses them so turns aren't billed per token. It doesn't apply to ACP agents, which bill through whatever provider they're set up with.
 - Installing a missing CLI globally.
 - Auto-allowing approvals.
 
@@ -46,7 +46,7 @@ for await (const event of turn) {
   }
 }
 const result = await turn.result; // never rejects
-if (result.status === "failed") handle(result.error.kind);
+if (result.status === "failed") handle(result.error?.kind);
 ```
 
 ## Rules that are easy to get wrong

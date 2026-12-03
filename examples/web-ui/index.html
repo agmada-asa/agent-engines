@@ -6,9 +6,10 @@
   <title>agent-engines web UI example</title>
   <style>
     body { font: 15px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
-    #log { white-space: pre-wrap; }
+    #log > div { white-space: pre-wrap; }
     .tool { color: #666; font-family: ui-monospace, monospace; font-size: 13px; }
     .approval { border: 1px solid #ccc; border-radius: 8px; padding: .75rem; margin: .5rem 0; }
+    .approval pre { background: #f4f4f4; padding: .5rem; overflow-x: auto; font-size: 12px; }
     .error { color: #b00; }
     form { display: flex; gap: .5rem; margin-top: 1rem; }
     input { flex: 1; padding: .5rem; }
@@ -21,7 +22,11 @@
     <button>Send</button>
   </form>
   <script type="module">
+    // The server prints the address with its token after the #, which never
+    // leaves the browser on its own. Every call sends it back.
+    const token = location.hash.slice(1);
     const log = document.getElementById("log");
+    const labels = { "allow": "Allow", "allow-session": "Always allow", "deny": "Deny" };
     let reply = null;
 
     function add(className, text) {
@@ -32,21 +37,48 @@
       return el;
     }
 
-    function approval(event) {
-      const box = add("approval", `Allow ${event.action}: ${event.command ?? event.title}?`);
-      box.id = `request-${event.id}`;
-      for (const [label, decision] of [["Allow", "allow"], ["Always allow", "allow-session"], ["Deny", "deny"]]) {
-        const button = document.createElement("button");
-        button.textContent = label;
-        button.onclick = () => {
-          box.remove();
-          fetch(`/requests/${encodeURIComponent(event.id)}`, { method: "POST", body: JSON.stringify({ decision }) });
-        };
-        box.append(" ", button);
-      }
+    function post(path, body) {
+      return fetch(path, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-token": token },
+        body: JSON.stringify(body),
+      });
     }
 
-    new EventSource("/events").onmessage = (message) => {
+    // Show what the agent wants before it can be allowed: the command, the
+    // diff, the host or the permissions asked for.
+    function approval(event) {
+      document.getElementById(`request-${event.id}`)?.remove();
+      const box = document.createElement("div");
+      box.className = "approval";
+      box.id = `request-${event.id}`;
+      const lines = [`${event.title} (${event.action})`];
+      if (event.command) lines.push(`$ ${event.command}`);
+      if (event.cwd) lines.push(`in ${event.cwd}`);
+      if (event.network) lines.push(`network: ${event.network}`);
+      if (event.reason) lines.push(`why: ${event.reason}`);
+      box.append(Object.assign(document.createElement("div"), { textContent: lines.join("\n") }));
+      const details = [
+        event.plan,
+        ...(event.changes ?? []).map((c) => `${c.kind} ${c.path}\n${c.diff ?? ""}`),
+        event.input === undefined ? undefined : JSON.stringify(event.input, null, 2),
+      ].filter(Boolean);
+      for (const text of details) box.append(Object.assign(document.createElement("pre"), { textContent: text }));
+
+      for (const decision of event.decisions) {
+        const button = document.createElement("button");
+        button.textContent = labels[decision] ?? decision;
+        button.onclick = async () => {
+          const response = await post(`/requests/${encodeURIComponent(event.id)}`, { decision });
+          if (response.ok) box.remove();
+          else add("error", await response.text());
+        };
+        box.append(button, " ");
+      }
+      log.append(box);
+    }
+
+    new EventSource(`/events?token=${token}`).onmessage = (message) => {
       const event = JSON.parse(message.data);
       if (event.type === "text") (reply ??= add("reply", "")).textContent += event.delta;
       else if (event.type === "tool") { add("tool", `[${event.name}]`); reply = null; }
@@ -59,9 +91,10 @@
     document.getElementById("send").onsubmit = async (e) => {
       e.preventDefault();
       const input = document.getElementById("text");
+      const response = await post("/messages", { text: input.value });
+      if (!response.ok) return add("error", await response.text());
       add("", `> ${input.value}`);
       reply = null;
-      await fetch("/messages", { method: "POST", body: JSON.stringify({ text: input.value }) });
       input.value = "";
     };
   </script>

@@ -1,16 +1,18 @@
-// A terminal chat with one agent. It streams the reply, shows tool calls and
-// asks you in the terminal before the agent runs a command or edits a file.
+// A terminal chat with one agent. It streams the reply, shows tool calls, and
+// asks you in the terminal whenever the runtime asks for an approval or has a
+// question. What needs approval is the runtime's call: on Codex, "ask" still
+// lets the agent edit files inside the workspace without asking.
 //
 //   node --import tsx examples/chat.ts claude /path/to/project
 //   node --import tsx examples/chat.ts codex /path/to/project
 //   node --import tsx examples/chat.ts opencode /path/to/project
 //
-// Type a message and press Enter. Ctrl+C stops the running turn; a second
-// Ctrl+C, or an empty line, quits.
+// Type a message and press Enter. Ctrl+C stops the running turn; Ctrl+C when
+// nothing is running, Ctrl+D, or an empty line quits.
 
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { ACP_AGENTS, createEngine, type AgentRequest, type Engine, type Turn } from "agent-engines";
+import { ACP_AGENTS, createEngine, type AgentRequest, type ApprovalDecision, type Engine, type Turn } from "agent-engines";
 
 const [runtime = "claude", cwd = process.cwd()] = process.argv.slice(2);
 
@@ -22,42 +24,58 @@ function engineFor(name: string): Engine {
 
 const engine = engineFor(runtime);
 const rl = createInterface({ input: stdin, output: stdout });
-
-// Check sign-in before anything else, and say what to do if it isn't ready.
-const ready = await engine.availability();
-if (!ready.ready) {
-  console.error(ready.message);
-  await engine.close();
-  process.exit(1);
-}
-
-const thread = await engine.startThread({ cwd, access: "ask" });
 let running: Turn | undefined;
+let asking: AbortController | undefined;
+let closed = false;
 
+// Ctrl+C during a turn stops it and drops any question it was waiting on.
 rl.on("SIGINT", () => {
   if (running) {
+    asking?.abort();
     void running.interrupt();
-    return;
+  } else {
+    rl.close();
   }
-  rl.close();
+});
+rl.on("close", () => {
+  closed = true;
+  asking?.abort();
 });
 
+async function ask(prompt: string): Promise<string | undefined> {
+  if (closed) return undefined;
+  asking = new AbortController();
+  try {
+    return await rl.question(prompt, { signal: asking.signal });
+  } catch {
+    return undefined; // Stopped with Ctrl+C or Ctrl+D.
+  } finally {
+    asking = undefined;
+  }
+}
+
+const choices: Record<string, ApprovalDecision> = { y: "allow", yes: "allow", a: "allow-session", always: "allow-session", n: "deny", no: "deny" };
+
 // Approvals and questions wait until respond() is called, so the turn pauses
-// here until you answer.
+// here until you answer. One left unanswered is cancelled when the turn ends.
 async function answer(request: AgentRequest): Promise<void> {
   switch (request.kind) {
     case "approval": {
-      const what = request.command ?? request.title;
-      const reply = await rl.question(`\nAllow ${request.action}: ${what}? [y]es / [a]lways / [n]o `);
-      const decision = reply.startsWith("a") ? "allow-session" : reply.startsWith("y") ? "allow" : "deny";
+      let decision: ApprovalDecision | undefined;
+      while (!decision) {
+        const reply = await ask(`\nAllow ${request.action}: ${request.command ?? request.title}? [y]es / [a]lways / [n]o `);
+        if (reply === undefined) return;
+        decision = choices[reply.trim().toLowerCase()];
+      }
       await request.respond({ decision });
       break;
     }
     case "question": {
       const answers: Record<string, string[]> = {};
       for (const q of request.questions) {
-        const choices = q.options.map((o, i) => `  ${i + 1}. ${o.label}`).join("\n");
-        const reply = await rl.question(`\n${q.question}\n${choices}\n> `);
+        const options = q.options.map((o, i) => `  ${i + 1}. ${o.label}`).join("\n");
+        const reply = await ask(`\n${q.question}\n${options}\n> `);
+        if (reply === undefined) return;
         const picked = q.options[Number(reply) - 1];
         answers[q.id] = [picked ? picked.label : reply];
       }
@@ -71,35 +89,47 @@ async function answer(request: AgentRequest): Promise<void> {
   }
 }
 
-while (true) {
-  const prompt = await rl.question("\n> ").catch(() => "");
-  if (!prompt.trim()) break;
+try {
+  // Check sign-in before anything else, and say what to do if it isn't ready.
+  const ready = await engine.availability();
+  if (!ready.ready) throw new Error(ready.message);
+  const thread = await engine.startThread({ cwd, access: "ask" });
 
-  running = thread.run(prompt);
-  for await (const event of running) {
-    switch (event.type) {
-      case "text.delta":
-        stdout.write(event.delta);
-        break;
-      case "tool.started":
-        stdout.write(`\n[${event.tool.name}]\n`);
-        break;
-      case "request":
-        await answer(event.request);
-        break;
-      default:
-        // The event union grows in minor releases, so always keep a default.
-        break;
+  while (true) {
+    const prompt = await ask("\n> ");
+    if (!prompt?.trim()) break;
+
+    running = thread.run(prompt);
+    for await (const event of running) {
+      switch (event.type) {
+        case "text.delta":
+          stdout.write(event.delta);
+          break;
+        case "tool.started":
+          stdout.write(`\n[${event.tool.name}]\n`);
+          break;
+        case "request":
+          await answer(event.request);
+          break;
+        default:
+          // The event union grows in minor releases, so always keep a default.
+          break;
+      }
     }
+
+    // turn.result never rejects: check status instead of using try/catch.
+    const result = await running.result;
+    running = undefined;
+    if (result.status === "failed") console.error(`\n${result.error?.kind}: ${result.error?.message}`);
+    if (result.status === "interrupted") console.error("\n(stopped)");
+    if (closed) break;
   }
 
-  // turn.result never rejects: check status instead of using try/catch.
-  const result = await running.result;
-  running = undefined;
-  if (result.status === "failed") console.error(`\n${result.error?.kind}: ${result.error?.message}`);
-  if (result.status === "interrupted") console.error("\n(stopped)");
+  console.log(`Thread ${thread.id}. Resume it later with engine.resumeThread(id, { cwd }).`);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+} finally {
+  rl.close();
+  await engine.close();
 }
-
-rl.close();
-console.log(`Thread ${thread.id}. Resume it later with engine.resumeThread(id, { cwd }).`);
-await engine.close();
