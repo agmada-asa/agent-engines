@@ -12,7 +12,7 @@
 
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { ACP_AGENTS, createEngine, type AgentRequest, type ApprovalDecision, type Engine, type Turn } from "agent-engines";
+import { ACP_AGENTS, createEngine, type AgentRequest, type ApprovalDecision, type ApprovalRequest, type Engine, type Turn } from "agent-engines";
 
 const [runtime = "claude", cwd = process.cwd()] = process.argv.slice(2);
 
@@ -61,11 +61,25 @@ const choices: Array<[ApprovalDecision, string[], string]> = [
   ["cancel", ["c", "cancel"], "[c]ancel"],
 ];
 
+// What an approval would allow, so it can be judged before answering: the
+// command, the diff (or the tool's input when there's none), the host, the plan.
+function details(request: ApprovalRequest): string {
+  const lines = [request.title];
+  if (request.command) lines.push(`$ ${request.command}${request.cwd ? `   (in ${request.cwd})` : ""}`);
+  if (request.network) lines.push(`network: ${request.network.host}`);
+  if (request.reason) lines.push(`why: ${request.reason}`);
+  if (request.plan) lines.push(request.plan);
+  for (const c of request.changes ?? []) lines.push(`${c.kind} ${c.path}${c.movedTo ? ` -> ${c.movedTo}` : ""}`, c.diff ?? "");
+  if (!request.command && !request.changes && request.input !== undefined) lines.push(JSON.stringify(request.input, null, 2));
+  return `${lines.filter(Boolean).join("\n")}\n`;
+}
+
 // Approvals and questions wait until respond() is called, so the turn pauses
 // here until you answer. One left unanswered is cancelled when the turn ends.
 async function answer(request: AgentRequest): Promise<void> {
   switch (request.kind) {
     case "approval": {
+      stdout.write(`\n${details(request)}`);
       // Offer only what this request allows (Codex says; otherwise the first three).
       const offered = choices.filter(([d]) => (request.decisions ?? ["allow", "allow-session", "deny"]).includes(d));
       const prompt = `\nAllow ${request.action}: ${request.command ?? request.title}? ${offered.map(([, , label]) => label).join(" / ")} `;
@@ -79,6 +93,12 @@ async function answer(request: AgentRequest): Promise<void> {
       break;
     }
     case "question": {
+      // This example reads answers in plain sight, so it won't take secrets.
+      if (request.questions.some((q) => q.secret)) {
+        stdout.write("\n(The agent asked for a secret; this example declines those.)\n");
+        await request.respond({});
+        break;
+      }
       const answers: Record<string, string[]> = {};
       for (const q of request.questions) {
         const options = q.options.map((o, i) => `  ${i + 1}. ${o.label}`).join("\n");

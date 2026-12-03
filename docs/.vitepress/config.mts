@@ -1,8 +1,13 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
 import llmstxt, { copyOrDownloadAsMarkdownButtons } from "vitepress-plugin-llms";
+import { rewriteMarkdownLinks } from "./markdown-links";
 
 export default defineConfig({
+  // Links in the Markdown copies for agents point at the published Markdown.
+  async buildEnd(site) {
+    await rewriteMarkdownLinks(site.outDir, "https://agmada-asa.github.io/agent-engines");
+  },
   title: "agent-engines",
   description: "One TypeScript API for Codex, Claude and any agent that speaks ACP.",
   base: "/agent-engines/",
