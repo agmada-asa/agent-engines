@@ -198,6 +198,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     if (typeof decision !== "string" || !offered.includes(decision)) throw new HttpError(400, `Use one of ${offered.join(", ")}.`);
     pending.delete(entry.request.id);
     await entry.request.respond({ decision: decision as ApprovalDecision });
+    // Not every runtime sends request.resolved, so tell every open page here.
+    broadcast({ type: "resolved", id: entry.request.id });
     res.writeHead(204).end();
     return;
   }

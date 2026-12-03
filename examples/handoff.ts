@@ -60,11 +60,12 @@ try {
   // output is undefined when the reply wasn't valid JSON, so check its shape.
   const problems = (findings.output as { problems?: unknown } | undefined)?.problems;
   if (!Array.isArray(problems)) throw new Error("Claude's reply didn't match the schema.");
-  const summary = (problems[0] as { summary?: unknown } | undefined)?.summary;
 
-  if (typeof summary !== "string") {
+  if (problems.length === 0) {
     console.log("Claude found no problems, so there's nothing to hand off.");
   } else {
+    const summary = (problems[0] as { summary?: unknown } | null)?.summary;
+    if (typeof summary !== "string") throw new Error("Claude's first problem has no summary.");
     console.log("Claude found:", JSON.stringify(problems, null, 2));
 
     // 2. Handoff: export the conversation and seed a thread on the other runtime.

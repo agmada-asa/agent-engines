@@ -101,8 +101,14 @@
       input.value = "";
       add("", `> ${text}`);
       reply = null;
-      const response = await post("/messages", { text });
-      if (!response.ok) add("error", `Not sent: ${await response.text()}`);
+      try {
+        const response = await post("/messages", { text });
+        if (response.ok) return;
+        add("error", `Not sent: ${await response.text()}`);
+      } catch {
+        add("error", "Not sent: the server didn't answer.");
+      }
+      input.value ||= text; // Give the text back so it can be sent again.
     };
   </script>
 </body>

@@ -65,8 +65,9 @@ jobs:
           site="https://agmada-asa.github.io/agent-engines"
           check() {
             index=$(curl -fsS --max-time 20 "$site/llms.txt") || { echo "Couldn't fetch llms.txt."; return 1; }
-            # Only the index entries ("- [Title](url)"), not links in the intro.
-            urls=$(printf '%s\n' "$index" | grep -E '^- \[' | grep -oE "\]\($site/[^)]+\)" | sed -e 's/^](//' -e 's/)$//' | sort -u)
+            # Only each index entry's own link ("- [Title](url): description"),
+            # not links in the intro or in a description.
+            urls=$(printf '%s\n' "$index" | sed -nE "s#^- \[[^]]*\]\(($site/[^)]+)\).*#\1#p" | sort -u)
             count=$(printf '%s\n' "$urls" | grep -c . || true)
             if [ "$count" -lt 10 ] || ! printf '%s\n' "$urls" | grep -q '/guide/agent-setup\.md$'; then
               echo "llms.txt lists $count pages; expected every docs page, including the agent setup guide."
