@@ -21,4 +21,4 @@ node --import tsx examples/web-ui/server.ts codex /path/to/project
 node --import tsx examples/handoff.ts /path/to/project
 ```
 
-In your own project, copy the file and run it the same way, with `tsx` installed, or on Node 23.6 or later with plain `node`.
+In your own project, copy the file and run it the same way with `tsx` installed, or with plain `node` on Node 23.6 or later. For the web UI, copy `index.html` into the same folder as `server.ts`.

@@ -61,6 +61,12 @@ const choices: Array<[ApprovalDecision, string[], string]> = [
   ["cancel", ["c", "cancel"], "[c]ancel"],
 ];
 
+// Text from the agent is shown with control characters escaped, so a title or
+// diff can't move the cursor and overwrite what's being approved.
+function printable(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 // What an approval would allow, so it can be judged before answering: the
 // command, the diff (or the tool's input when there's none), the host, the plan.
 function details(request: ApprovalRequest): string {
@@ -71,8 +77,13 @@ function details(request: ApprovalRequest): string {
   if (request.plan) lines.push(request.plan);
   for (const c of request.changes ?? []) lines.push(`${c.kind} ${c.path}${c.movedTo ? ` -> ${c.movedTo}` : ""}`, c.diff ?? "");
   if (!request.command && !request.changes && request.input !== undefined) lines.push(JSON.stringify(request.input, null, 2));
-  return `${lines.filter(Boolean).join("\n")}\n`;
+  return `${printable(lines.filter(Boolean).join("\n"))}\n`;
 }
+
+// Decisions to offer when the request doesn't list them. Only Codex's
+// "always" is limited to what's shown: on Claude it also saves the rule
+// suggestions Claude sends, which this example doesn't display, so it isn't offered.
+const defaultDecisions: ApprovalDecision[] = runtime === "codex" ? ["allow", "allow-session", "deny"] : ["allow", "deny"];
 
 // Approvals and questions wait until respond() is called, so the turn pauses
 // here until you answer. One left unanswered is cancelled when the turn ends.
@@ -80,9 +91,9 @@ async function answer(request: AgentRequest): Promise<void> {
   switch (request.kind) {
     case "approval": {
       stdout.write(`\n${details(request)}`);
-      // Offer only what this request allows (Codex says; otherwise the first three).
-      const offered = choices.filter(([d]) => (request.decisions ?? ["allow", "allow-session", "deny"]).includes(d));
-      const prompt = `\nAllow ${request.action}: ${request.command ?? request.title}? ${offered.map(([, , label]) => label).join(" / ")} `;
+      // Offer only what this request allows (Codex says; otherwise the defaults above).
+      const offered = choices.filter(([d]) => (request.decisions ?? defaultDecisions).includes(d));
+      const prompt = `\nAllow ${request.action}: ${printable(request.command ?? request.title)}? ${offered.map(([, , label]) => label).join(" / ")} `;
       let decision: ApprovalDecision | undefined;
       while (!decision) {
         const reply = await ask(prompt);
@@ -102,7 +113,7 @@ async function answer(request: AgentRequest): Promise<void> {
       const answers: Record<string, string[]> = {};
       for (const q of request.questions) {
         const options = q.options.map((o, i) => `  ${i + 1}. ${o.label}`).join("\n");
-        const reply = await ask(`\n${q.question}\n${options}\n> `);
+        const reply = await ask(`\n${printable(`${q.question}\n${options}`)}\n> `);
         if (reply === undefined) return;
         const picked = q.options[Number(reply) - 1];
         answers[q.id] = [picked ? picked.label : reply];

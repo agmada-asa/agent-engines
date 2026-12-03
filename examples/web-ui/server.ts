@@ -45,9 +45,11 @@ function broadcast(data: unknown): void {
 // What the page needs to decide on an approval. Requests also carry respond()
 // and the runtime's raw message, which stay on the server.
 function describe(r: ApprovalRequest): unknown {
-  // The decisions this request allows (Codex says; otherwise the plain three).
+  // The decisions this request allows (Codex says). Otherwise allow or deny,
+  // plus "always" on Codex only: on Claude it also saves the rule suggestions
+  // Claude sends, which this page doesn't show.
   // Cancel is left out unless it's the only one, so a request always has a button.
-  const offered = r.decisions ?? ["allow", "allow-session", "deny"];
+  const offered = r.decisions ?? (runtime === "codex" ? ["allow", "allow-session", "deny"] : ["allow", "deny"]);
   const withoutCancel = offered.filter((d) => d !== "cancel");
   const decisions = withoutCancel.length ? withoutCancel : offered;
   return {
@@ -115,8 +117,10 @@ async function runTurn(text: string): Promise<void> {
 }
 
 class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  status: number;
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 
