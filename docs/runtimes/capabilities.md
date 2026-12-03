@@ -1,3 +1,7 @@
+---
+description: What Codex, Claude and ACP agents each support, as reported by capabilities().
+---
+
 # Capabilities
 
 `await engine.capabilities()` describes what the runtime can do, so a UI shows only the controls that work. When a feature is `false`, its method throws `UnsupportedFeatureError`, except that ACP's `steer` throws `SteerRejectedError`. A conformance test runs each feature with a method against every engine.

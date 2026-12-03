@@ -1,3 +1,7 @@
+---
+description: History, fork and rewind, plan mode and access per turn, structured output, and moving a conversation to another runtime.
+---
+
 # Threads and history
 
 ## History, fork and rewind

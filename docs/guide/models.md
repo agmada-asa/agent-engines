@@ -1,3 +1,7 @@
+---
+description: Listing models, setting model, effort and fast mode per thread or turn, and Codex speed tiers.
+---
+
 # Models, effort and speed
 
 ## Choosing a model

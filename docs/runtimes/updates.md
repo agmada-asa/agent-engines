@@ -1,3 +1,7 @@
+---
+description: Checking installed and published runtime versions, updating or pinning a CLI, and reading release notes.
+---
+
 # Versions and updates
 
 `engine.runtimeVersion()` says what's installed and what's published, without starting a turn or an app-server. `engine.updateRuntime()` moves it.

@@ -1,3 +1,7 @@
+---
+description: Everything startThread, resumeThread and forkThread take, what each option becomes on each runtime, and the access levels.
+---
+
 # Thread options
 
 What `startThread`, `resumeThread` and `forkThread` take, and what each option becomes on each runtime.

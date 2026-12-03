@@ -1,3 +1,7 @@
+---
+description: Goals, code review, shell and background tasks, MCP servers, skills, commands and realtime, which vary by runtime.
+---
+
 # Agent features
 
 Support varies by runtime. See [Capabilities](/runtimes/capabilities) for the comparison.

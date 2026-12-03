@@ -1,3 +1,7 @@
+---
+description: How agent-engines uses Codex and Claude subscription sign-ins, why it refuses API keys by default, and what to check before building for other people.
+---
+
 # Sign-in and billing
 
 agent-engines uses the sign-ins from `codex login` and `claude`.

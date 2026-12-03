@@ -1,3 +1,7 @@
+---
+description: Which processes each runtime starts, how a failed turn reports why, and what recovery is left to your app.
+---
+
 # Processes and failures
 
 ## How runtimes run

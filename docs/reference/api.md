@@ -1,3 +1,7 @@
+---
+description: Every method on Engine, Thread and Turn, plus errors, presets, helpers, constants and internals.
+---
+
 # Public API
 
 ## `createEngine`

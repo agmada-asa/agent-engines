@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-engines web UI example</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+    #log { white-space: pre-wrap; }
+    .tool { color: #666; font-family: ui-monospace, monospace; font-size: 13px; }
+    .approval { border: 1px solid #ccc; border-radius: 8px; padding: .75rem; margin: .5rem 0; }
+    .error { color: #b00; }
+    form { display: flex; gap: .5rem; margin-top: 1rem; }
+    input { flex: 1; padding: .5rem; }
+  </style>
+</head>
+<body>
+  <div id="log"></div>
+  <form id="send">
+    <input id="text" placeholder="Ask the agent something" autocomplete="off">
+    <button>Send</button>
+  </form>
+  <script type="module">
+    const log = document.getElementById("log");
+    let reply = null;
+
+    function add(className, text) {
+      const el = document.createElement("div");
+      el.className = className;
+      el.textContent = text;
+      log.append(el);
+      return el;
+    }
+
+    function approval(event) {
+      const box = add("approval", `Allow ${event.action}: ${event.command ?? event.title}?`);
+      box.id = `request-${event.id}`;
+      for (const [label, decision] of [["Allow", "allow"], ["Always allow", "allow-session"], ["Deny", "deny"]]) {
+        const button = document.createElement("button");
+        button.textContent = label;
+        button.onclick = () => {
+          box.remove();
+          fetch(`/requests/${encodeURIComponent(event.id)}`, { method: "POST", body: JSON.stringify({ decision }) });
+        };
+        box.append(" ", button);
+      }
+    }
+
+    new EventSource("/events").onmessage = (message) => {
+      const event = JSON.parse(message.data);
+      if (event.type === "text") (reply ??= add("reply", "")).textContent += event.delta;
+      else if (event.type === "tool") { add("tool", `[${event.name}]`); reply = null; }
+      else if (event.type === "files") add("tool", `changed ${event.paths.join(", ")}`);
+      else if (event.type === "approval") approval(event);
+      else if (event.type === "resolved") document.getElementById(`request-${event.id}`)?.remove();
+      else if (event.type === "done") { if (event.error) add("error", event.error); reply = null; }
+    };
+
+    document.getElementById("send").onsubmit = async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("text");
+      add("", `> ${input.value}`);
+      reply = null;
+      await fetch("/messages", { method: "POST", body: JSON.stringify({ text: input.value }) });
+      input.value = "";
+    };
+  </script>
+</body>
+</html>
