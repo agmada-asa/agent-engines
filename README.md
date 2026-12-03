@@ -13,7 +13,7 @@ Every coding agent has its own interface. Codex has a JSON-RPC app-server, Claud
 ```ts
 import { createEngine } from "agent-engines";
 
-const engine = createEngine("claude"); // or "codex"
+const engine = createEngine("claude"); // or "codex", with one of its models below
 
 const thread = await engine.startThread({ cwd: "/path/to/project", model: "haiku" });
 const turn = thread.run("Summarise this repository.");
@@ -51,6 +51,15 @@ npm install agent-engines
 ```
 
 Next, follow [Getting started](https://agmada-asa.github.io/agent-engines/guide/getting-started).
+
+There are runnable [examples](examples) of a terminal chat, a web UI with approval buttons, and a Claude-to-Codex handoff.
+
+## For coding agents
+
+- To have your agent set it up, point it at [Set up with a coding agent](https://agmada-asa.github.io/agent-engines/guide/agent-setup.md).
+- The [agent-engines skill](skills/agent-engines/SKILL.md) gives Claude Code and other agents the core pattern and the mistakes to avoid. Copy the folder into `.claude/skills/`.
+- The npm package includes the docs as Markdown, the examples and the skill, so an agent can read them in `node_modules/agent-engines/`.
+- The whole docs site is in [llms-full.txt](https://agmada-asa.github.io/agent-engines/llms-full.txt).
 
 ## What it leaves to you
 

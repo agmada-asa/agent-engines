@@ -1,3 +1,7 @@
+---
+description: Install agent-engines, check a runtime is signed in, run a first turn and resume a thread.
+---
+
 # Getting started
 
 ## Install
@@ -21,7 +25,7 @@ Each runtime has its own requirement:
 ```ts
 import { createEngine } from "agent-engines";
 
-const engine = createEngine("claude"); // or "codex"
+const engine = createEngine("claude"); // or "codex", with one of its models below
 
 const ready = await engine.availability();
 if (!ready.ready) throw new Error(ready.message);

@@ -9,9 +9,15 @@ import "@fontsource-variable/archivo/wdth.css";
 import "./custom.css";
 import HeroAgents from "./HeroAgents.vue";
 import HomeHighlights from "./HomeHighlights.vue";
+// "Copy page" and "Open in ChatGPT / Claude" under each page title, for readers
+// who want to hand a page to their coding agent.
+import CopyOrDownloadAsMarkdownButtons from "vitepress-plugin-llms/vitepress-components/CopyOrDownloadAsMarkdownButtons.vue";
 
 const theme: Theme = {
   extends: DefaultTheme,
+  enhanceApp({ app }) {
+    app.component("CopyOrDownloadAsMarkdownButtons", CopyOrDownloadAsMarkdownButtons);
+  },
   Layout: () =>
     h(DefaultTheme.Layout, null, {
       "home-hero-before": () => h(HeroAgents),

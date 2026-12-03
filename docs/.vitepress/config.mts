@@ -1,6 +1,13 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitepress";
+import llmstxt, { copyOrDownloadAsMarkdownButtons } from "vitepress-plugin-llms";
+import { rewriteMarkdownLinks } from "./markdown-links";
 
 export default defineConfig({
+  // Links in the Markdown copies for agents point at the published Markdown.
+  async buildEnd(site) {
+    await rewriteMarkdownLinks(site.outDir, "https://agmada-asa.github.io/agent-engines");
+  },
   title: "agent-engines",
   description: "One TypeScript API for Codex, Claude and any agent that speaks ACP.",
   base: "/agent-engines/",
@@ -12,6 +19,30 @@ export default defineConfig({
     ["meta", { name: "theme-color", media: "(prefers-color-scheme: light)", content: "#f3f0e8" }],
     ["meta", { name: "theme-color", media: "(prefers-color-scheme: dark)", content: "#0d0c0a" }],
   ],
+  markdown: {
+    config(md) {
+      md.use(copyOrDownloadAsMarkdownButtons, { showDownload: false });
+    },
+  },
+  // Writes llms.txt, llms-full.txt and a Markdown copy of every page, for coding agents.
+  vite: {
+    resolve: {
+      alias: [
+        // Our own "Open in ChatGPT / Claude" prompt; see theme/open-in-ai.ts.
+        {
+          find: /^\.\/composables\/copy-or-download-as-markdown-buttons$/,
+          replacement: fileURLToPath(new URL("./theme/open-in-ai.ts", import.meta.url)),
+        },
+      ],
+    },
+    plugins: [
+      llmstxt({
+        domain: "https://agmada-asa.github.io",
+        details:
+          "agent-engines is an npm package (Node 22+, ESM only) that runs Codex, Claude and ACP agents through one API of threads, turns and events. If you are a coding agent adding it to someone's project, follow [Set up with a coding agent](https://agmada-asa.github.io/agent-engines/guide/agent-setup.md) step by step.",
+      }),
+    ],
+  },
   themeConfig: {
     nav: [
       { text: "Guide", link: "/guide/getting-started" },
@@ -24,6 +55,7 @@ export default defineConfig({
         text: "Guide",
         items: [
           { text: "Getting started", link: "/guide/getting-started" },
+          { text: "Set up with a coding agent", link: "/guide/agent-setup" },
           { text: "Sign-in and billing", link: "/guide/sign-in" },
           { text: "Models, effort and speed", link: "/guide/models" },
           { text: "Threads and history", link: "/guide/threads" },

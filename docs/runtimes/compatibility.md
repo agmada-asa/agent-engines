@@ -1,3 +1,7 @@
+---
+description: How agent-engines checks which Codex and Claude Code versions it can run, and the weekly check against new releases.
+---
+
 # Compatibility checks
 
 ## Codex

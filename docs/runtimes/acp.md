@@ -1,3 +1,7 @@
+---
+description: Driving OpenCode, Gemini CLI, Antigravity or any Agent Client Protocol agent, and how they differ from Codex and Claude.
+---
+
 # ACP agents
 
 `AcpEngine` drives any agent that speaks [Agent Client Protocol](https://agentclientprotocol.com) version 1 over stdio. It starts one agent process per engine and opens a session per thread.

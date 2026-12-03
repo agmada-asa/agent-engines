@@ -52,3 +52,41 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # Coding agents read llms.txt and the pages it lists, so check they're all
+  # served after each deploy. Pages can take a minute to update, so it retries.
+  check-llms-txt:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Every URL in llms.txt answers 200
+        run: |
+          site="https://agmada-asa.github.io/agent-engines"
+          check() {
+            index=$(curl -fsS --max-time 20 "$site/llms.txt") || { echo "Couldn't fetch llms.txt."; return 1; }
+            # Only each index entry's own link ("- [Title](url): description"),
+            # not links in the intro or in a description.
+            urls=$(printf '%s\n' "$index" | sed -nE "s#^- \[[^]]*\]\(($site/[^)]+)\).*#\1#p" | sort -u)
+            count=$(printf '%s\n' "$urls" | grep -c . || true)
+            if [ "$count" -lt 10 ] || ! printf '%s\n' "$urls" | grep -q '/guide/agent-setup\.md$'; then
+              echo "llms.txt lists $count pages; expected every docs page, including the agent setup guide."
+              return 1
+            fi
+            failed=0
+            for url in "$site/llms-full.txt" $urls; do
+              # A 200 counts only if the whole transfer finished too.
+              if ! code=$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' "$url") || [ "$code" != "200" ]; then
+                echo "${code:-000} $url"
+                failed=1
+              fi
+            done
+            [ "$failed" = 0 ] && echo "llms.txt and all $count pages it lists are served."
+            return "$failed"
+          }
+          for attempt in 1 2 3 4 5 6; do
+            if check; then exit 0; fi
+            echo "Attempt $attempt failed; retrying in 30 seconds."
+            sleep 30
+          done
+          exit 1
