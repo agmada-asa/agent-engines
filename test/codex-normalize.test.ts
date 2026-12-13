@@ -227,6 +227,49 @@ test("classifyCodexError", () => {
   assert.deepEqual(codexRateLimits(undefined), []);
 });
 
+test("classifyCodexError: Codex 0.177 spend caps, policy blocks and persistent deadlines", () => {
+  const rejected = [{ status: "rejected" as const, resetsAt: new Date("2026-12-13T13:00:00Z") }];
+  for (const info of ["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"]) {
+    // A spend cap doesn't reset with the subscription window.
+    assert.deepEqual(classifyCodexError({ message: "cap", codexErrorInfo: info }, rejected), { kind: "usage-limit", message: "cap" });
+  }
+  for (const info of ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied"]) {
+    assert.equal(classifyCodexError({ message: "blocked", codexErrorInfo: info }).kind, "policy");
+  }
+  assert.deepEqual(
+    classifyCodexError({ message: "Incomplete response returned, reason: reasoning_deadline_exceeded", codexErrorInfo: "other" }),
+    { kind: "deadline", message: "Incomplete response returned, reason: reasoning_deadline_exceeded" },
+  );
+  assert.equal(classifyCodexError({ message: "x", codexErrorInfo: "reasoningDeadlineExceeded" }).kind, "deadline");
+  assert.equal(classifyCodexError({ message: "Incomplete response returned, reason: max_output_tokens", codexErrorInfo: null }).kind, "other");
+});
+
+test("a persistent turn's sleep is a builtin tool, and tool events carry Codex's item times", () => {
+  const n = normalizer();
+  const started = n.normalize("item/started", { threadId: T, turnId: "turn-1", item: { type: "sleep", id: "s1", durationMs: 600_000, startedAtMs: 1_765_600_000_000, completedAtMs: null } });
+  assert.deepEqual(started, [{
+    threadId: T, turnId: "turn-1", type: "tool.started", itemId: "s1",
+    tool: { kind: "builtin", name: "sleep", input: { durationMs: 600_000 } }, startedAtMs: 1_765_600_000_000,
+  }]);
+  const done = n.normalize("item/completed", { threadId: T, turnId: "turn-1", item: { type: "sleep", id: "s1", durationMs: 600_000, startedAtMs: 1_765_600_000_000, completedAtMs: 1_765_600_600_000 } });
+  assert.deepEqual(done, [{
+    threadId: T, turnId: "turn-1", type: "tool.completed", itemId: "s1",
+    tool: { kind: "builtin", name: "sleep", input: { durationMs: 600_000 } }, isError: false, startedAtMs: 1_765_600_000_000, completedAtMs: 1_765_600_600_000,
+  }]);
+  // Older Codex records no times, and the fields stay absent.
+  const command = n.normalize("item/completed", { threadId: T, turnId: "turn-1", item: { type: "commandExecution", id: "c1", command: "ls", cwd: "/", status: "completed", aggregatedOutput: "", exitCode: 0 } });
+  assert.equal("startedAtMs" in command[0]!, false);
+  assert.equal("completedAtMs" in command[0]!, false);
+});
+
+test("a turn that runs past a persistent deadline fails with kind deadline", () => {
+  const n = normalizer();
+  n.normalize("error", { threadId: T, turnId: "turn-1", willRetry: false, error: { message: "Incomplete response returned, reason: reasoning_deadline_exceeded", codexErrorInfo: "other", additionalDetails: null } });
+  const [failed] = n.normalize("turn/completed", { threadId: T, turn: { id: "turn-1", status: "failed", items: [], error: null } });
+  assert.equal(failed?.type, "turn.failed");
+  assert.equal(failed?.type === "turn.failed" && failed.error.kind, "deadline");
+});
+
 test("approval requests map decisions to Codex's", async () => {
   const command = codexRequest(5, "item/commandExecution/requestApproval", { threadId: T, turnId: "turn-1", itemId: "c", command: "rm -rf build", cwd: "/repo", reason: "cleanup" })!;
   assert.equal(command.request.kind, "approval");

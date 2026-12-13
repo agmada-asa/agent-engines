@@ -41,6 +41,25 @@ Models that list `ultra` in `efforts` accept `effort: "ultra"`, which Codex's pr
 await thread.run("Migrate the test suite", { effort: "ultra" }).result;
 ```
 
+### Codex's `persistent` effort
+
+Models that list `persistent` in `efforts` (GPT-6.3 Astra, as of Codex 0.177) accept `effort: "persistent"`. Codex then tells the model to keep working on the task, check and improve its own result, and not stop early. It also gives the model a deadline 24 hours away, and a clock it can read and sleep on between checks. Codex moves the deadline on every 12 hours, so the turn can keep going for longer than a day. It ends when the model is done or when you stop it.
+
+```ts
+const turn = thread.run("Keep the nightly build green and fix what breaks", { effort: "persistent" });
+// Stop it whenever you like. A stopped turn ends with status "interrupted".
+await turn.interrupt();
+```
+
+A persistent turn can use a lot of tokens and a large part of a subscription's allowance, so think of it as a job to supervise:
+
+- Keep the `Turn` handle so you can call `turn.interrupt()`, or `thread.activeTurn?.interrupt()` from elsewhere. Closing the engine stops the app-server and the turn with it.
+- The engine has no time limit on a turn, and doesn't flag a quiet one as stuck. While the model sleeps, the only event is a `tool.started` for the builtin `sleep` tool, with `input.durationMs`, and a `tool.completed` when it wakes.
+- Like any effort, `persistent` sticks for later turns. Pass another effort on the next turn to go back.
+- If a persistent turn ever runs past its deadline, it fails with `error.kind: "deadline"`.
+
+`persistent` also works for subagents, in an agent's `effort`.
+
 ## Speed
 
 `fastMode: true` asks for the runtime's faster option on models whose catalogue entry has `fastMode: true`.

@@ -168,6 +168,40 @@ test("plan mode is a thread setting, an access level goes to turn/start, and bot
   await engine.close();
 });
 
+test("the persistent effort is listed, and reaches turn/start, the mode setting and subagent roles", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/settings/update": () => ({}),
+    "turn/interrupt": (params: any, server: FakeAppServer) => {
+      queueMicrotask(() => server.notify("turn/completed", { threadId: THREAD, turn: { id: params.turnId, status: "interrupted", items: [], error: null } }));
+      return {};
+    },
+    "model/list": () => ({
+      data: [{
+        id: "gpt-6.3-astra", model: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", description: "", hidden: false, isDefault: true,
+        supportedReasoningEfforts: ["low", "max", "ultra", "persistent"].map((reasoningEffort) => ({ reasoningEffort, description: "" })),
+        defaultReasoningEffort: "low", inputModalities: ["text"], serviceTiers: [],
+      }],
+      nextCursor: null,
+    }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  assert.deepEqual((await engine.models())[0]?.efforts, ["low", "max", "ultra", "persistent"]);
+  const thread = await engine.startThread({
+    cwd: "/work", model: "gpt-6.3-astra",
+    agents: { watcher: { description: "Watches a deploy", prompt: "Watch it.", effort: "persistent" } },
+  });
+  const server = children[0]!;
+  const role = server.requests("thread/start")[0].config.agents.watcher;
+  assert.match(await readFile(role.config_file, "utf8"), /^model_reasoning_effort = "persistent"$/mu);
+  const turn = thread.run("Keep the build green", { effort: "persistent", mode: "default" });
+  await until(() => server.requests("turn/start").length === 1);
+  assert.equal(server.requests("turn/start")[0].effort, "persistent");
+  assert.equal(server.requests("thread/settings/update")[0].collaborationMode.settings.reasoning_effort, "persistent");
+  await turn.interrupt();
+  assert.equal((await turn.result).status, "interrupted");
+  await engine.close();
+});
+
 test("an output schema goes to turn/start and the reply comes back parsed", async () => {
   const { spawn, children } = fakeSpawner(handlers());
   const engine = new CodexEngine({ spawnProcess: spawn });

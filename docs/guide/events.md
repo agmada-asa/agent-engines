@@ -58,6 +58,7 @@ These events are for showing work as it happens. None of them changes a turn's r
 | `tool.input.progress` | Not sent | A tool call's `name` as the model starts writing it, then the running `characters` of its input about every 2,000 characters. `tool.started` follows with the same `itemId` once the input is complete, which for a large Write can be minutes later |
 | `tool.output.delta` | Command output as it streams | Not sent; the SDK doesn't stream command output |
 | `tool.progress` | MCP tool progress `message` | `elapsedSeconds` of a running tool |
+| Tool times | `startedAtMs` on `tool.started`, and `startedAtMs` and `completedAtMs` on `tool.completed`, as Unix milliseconds, from Codex 0.177 | Not sent |
 | `diff.updated` | The turn's whole unified diff so far, replacing the last one | Not sent; use `file.changed` |
 | `plan.updated` | The checklist, whole each time, with an optional `explanation` | Each TodoWrite list, with `itemId` of the call |
 | `plan.proposal.delta` / `.done` | A plan streamed in plan mode; `.done` has the final text | `.done` with the plan when Claude asks to leave plan mode |

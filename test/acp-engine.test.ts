@@ -413,6 +413,18 @@ test("run() fails with kind limit when the agent stops at max_tokens", async () 
   await engine.close();
 });
 
+test("run() fails with kind policy, after a refusal notice, when the agent refuses", async () => {
+  const { engine } = engineWith({ "session/prompt": () => ({ stopReason: "refusal" }) });
+  const thread = await engine.startThread({ cwd: CWD });
+  const turn = thread.run("Something it won't do");
+  const events = await drain(turn);
+  const result = await turn.result;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error?.kind, "policy");
+  assert.equal(ofType(events, "notice")[0]?.kind, "refusal");
+  await engine.close();
+});
+
 test("steer() rejects with SteerRejectedError", async () => {
   const { engine } = engineWith();
   const thread = await engine.startThread({ cwd: CWD });

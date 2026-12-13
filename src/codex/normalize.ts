@@ -75,18 +75,38 @@ function errorKind(info: unknown): string | undefined {
 }
 
 /**
+ * The Responses API ends a persistent-reasoning response that runs out of time
+ * as incomplete, reason `reasoning_deadline_exceeded`. Codex has no error kind
+ * for it yet and reports it in the message ("Incomplete response returned,
+ * reason: …"), so the message is checked as well as the kind.
+ */
+const DEADLINE_EXCEEDED = /reasoning[_ ]deadline[_ ]exceeded/iu;
+
+/**
  * Classifies a Codex turn error. A usage limit takes its reset time from the
  * latest rate limit snapshot, since the error itself does not carry one.
+ * Kinds newer than the pinned protocol are matched as plain strings.
  */
 export function classifyCodexError(error: Json | undefined | null, limits: readonly RateLimit[] = []): TurnError {
   const message = typeof error?.message === "string" && error.message ? error.message : "The Codex turn failed.";
   const kind = errorKind(error?.codexErrorInfo);
   const resetsAt = limits.filter((limit) => limit.status === "rejected" && limit.resetsAt).map((limit) => limit.resetsAt!)
     .sort((a, b) => b.getTime() - a.getTime())[0];
+  if ((kind && /deadline/iu.test(kind)) || DEADLINE_EXCEEDED.test(message)) return { kind: "deadline", message };
   switch (kind) {
     case "usageLimitExceeded":
     case "sessionBudgetExceeded":
       return { kind: "usage-limit", message, ...(resetsAt ? { resetsAt } : {}) };
+    case "apiKeySpendLimitExceeded": // Codex 0.177+: a spend cap on the key, project or organisation
+    case "projectSpendLimitExceeded":
+    case "organizationSpendLimitExceeded":
+      // A spend cap isn't a subscription window, so a window's reset time would be wrong here.
+      return { kind: "usage-limit", message };
+    case "cyberPolicy":
+    case "bioPolicy": // Codex 0.177+
+    case "misalignmentPolicyViolation":
+    case "inferenceHookDenied": // Codex 0.177+: an administrator's inference hook refused the request
+      return { kind: "policy", message };
     case "rateLimitExceeded":
       return { kind: "rate-limit", message, ...(resetsAt ? { resetsAt } : {}) };
     case "serverOverloaded":
@@ -140,9 +160,19 @@ export function codexTool(item: Json): ToolCall | undefined {
       return { kind: "builtin", name: "view_image", input: { path: item.path } };
     case "imageGeneration":
       return { kind: "builtin", name: "image_generation", input: {} };
+    case "sleep": // `clock.sleep`, which a persistent turn uses to wait between checks
+      return { kind: "builtin", name: "sleep", input: { durationMs: item.durationMs } };
     default:
       return undefined;
   }
+}
+
+/** When a Codex item started and completed, as Unix milliseconds, where Codex recorded them (0.177+). */
+function itemTimes(item: Json, which: "started" | "both"): { startedAtMs?: number; completedAtMs?: number } {
+  const time = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+  const startedAtMs = time(item.startedAtMs);
+  const completedAtMs = which === "both" ? time(item.completedAtMs) : undefined;
+  return { ...(startedAtMs !== undefined ? { startedAtMs } : {}), ...(completedAtMs !== undefined ? { completedAtMs } : {}) };
 }
 
 /** Output and failure of a completed tool item. */
@@ -474,7 +504,7 @@ export class CodexNormalizer {
     }
     if (item.type === "contextCompaction") return [{ ...base, type: "status", status: { state: "compacting" } }];
     const tool = codexTool(item);
-    return tool ? [{ ...base, type: "tool.started", itemId: String(item.id), tool }] : [];
+    return tool ? [{ ...base, type: "tool.started", itemId: String(item.id), tool, ...itemTimes(item, "started") }] : [];
   }
 
   private itemCompleted(item: Json, base: { threadId: string; turnId: string; agentId?: string }, agentId?: string): AgentEvent[] {
@@ -513,7 +543,7 @@ export class CodexNormalizer {
     }
     const tool = codexTool(item);
     if (!tool) return [];
-    const events: AgentEvent[] = [{ ...base, type: "tool.completed", itemId, tool, ...toolOutcome(item) }];
+    const events: AgentEvent[] = [{ ...base, type: "tool.completed", itemId, tool, ...toolOutcome(item), ...itemTimes(item, "both") }];
     if (item.type === "collabAgentToolCall") {
       if (item.tool === "spawnAgent") {
         // The spawn call can finish after a quick subagent has: that isn't it starting again.

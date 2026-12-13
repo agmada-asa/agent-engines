@@ -1030,9 +1030,12 @@ export interface TurnResult {
 /**
  * Why a turn failed, classified so a consumer can react (retry later, sign in…).
  * `limit` is one of the thread's own `limits` (too many round trips, the budget spent).
+ * `policy` means a safety policy or an administrator's hook blocked the request,
+ * so sending it again will fail the same way. `deadline` means the turn ran past
+ * the time budget the runtime gave it (Codex's `persistent` effort).
  */
 export interface TurnError {
-  kind: "usage-limit" | "rate-limit" | "context-window" | "auth" | "model" | "connection" | "limit" | "other";
+  kind: "usage-limit" | "rate-limit" | "context-window" | "auth" | "model" | "connection" | "limit" | "policy" | "deadline" | "other";
   message: string;
   /** When a usage or rate limit resets, if the runtime said. */
   resetsAt?: Date;
@@ -1155,8 +1158,12 @@ export type AgentEvent = EventBase &
      * shows before `tool.started`. `itemId` is the one `tool.started` will carry.
      */
     | { type: "tool.input.progress"; itemId: string; name: string; characters: number }
-    | { type: "tool.started"; itemId: string; tool: ToolCall }
-    | { type: "tool.completed"; itemId: string; tool: ToolCall; output?: string; media?: ToolMedia[]; isError: boolean }
+    /**
+     * `startedAtMs` and `completedAtMs` are Unix times in milliseconds, set when
+     * the runtime records them (Codex 0.177+), so a host can show how long a tool took.
+     */
+    | { type: "tool.started"; itemId: string; tool: ToolCall; startedAtMs?: number }
+    | { type: "tool.completed"; itemId: string; tool: ToolCall; output?: string; media?: ToolMedia[]; isError: boolean; startedAtMs?: number; completedAtMs?: number }
     /** Live output of a running command, in order. `tool.completed` still carries the whole output. */
     | { type: "tool.output.delta"; itemId: string; delta: string }
     /** A running tool's progress: a message from the tool (Codex MCP) or time elapsed (Claude). */
