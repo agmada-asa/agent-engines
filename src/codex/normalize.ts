@@ -167,11 +167,13 @@ export function codexTool(item: Json): ToolCall | undefined {
   }
 }
 
-/** When a Codex item started and completed, as Unix milliseconds, where Codex recorded them (0.177+). */
-function itemTimes(item: Json, which: "started" | "both"): { startedAtMs?: number; completedAtMs?: number } {
-  const time = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
-  const startedAtMs = time(item.startedAtMs);
-  const completedAtMs = which === "both" ? time(item.completedAtMs) : undefined;
+/** A Unix millisecond time Codex sent, if it is one. */
+function time(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Leaves out the times that are unknown. */
+function times(startedAtMs: number | undefined, completedAtMs?: number): { startedAtMs?: number; completedAtMs?: number } {
   return { ...(startedAtMs !== undefined ? { startedAtMs } : {}), ...(completedAtMs !== undefined ? { completedAtMs } : {}) };
 }
 
@@ -309,6 +311,8 @@ export class CodexNormalizer {
   private readonly turnErrors = new Map<string, Json>();
   private readonly phases = new Map<string, MessagePhase>();
   private readonly proposed = new Map<string, FileChange[]>();
+  /** When each running tool started, for its `tool.completed` when the completed item leaves the time out. */
+  private readonly toolStarts = new Map<string, number>();
   private latestUsage?: TokenUsage;
   /** Tokens in the context after the last model call, and the window's size. */
   context?: { usedTokens: number; maxTokens?: number };
@@ -394,10 +398,11 @@ export class CodexNormalizer {
         const status = threadStatus(record(p.status));
         return status ? [{ ...base(), type: "status", status }] : [];
       }
+      // Codex 0.177 times the item on the notification, and on the item only when it recorded one.
       case "item/started":
-        return this.itemStarted(record(p.item) ?? {}, base(p.turnId));
+        return this.itemStarted(record(p.item) ?? {}, base(p.turnId), time(record(p.item)?.startedAtMs) ?? time(p.startedAtMs));
       case "item/completed":
-        return this.itemCompleted(record(p.item) ?? {}, base(p.turnId), agentId);
+        return this.itemCompleted(record(p.item) ?? {}, base(p.turnId), agentId, time(record(p.item)?.completedAtMs) ?? time(p.completedAtMs));
       case "thread/tokenUsage/updated": {
         if (agentId) return [];
         const usage = codexUsage(record(p.tokenUsage));
@@ -487,7 +492,7 @@ export class CodexNormalizer {
     };
   }
 
-  private itemStarted(item: Json, base: { threadId: string; turnId: string; agentId?: string }): AgentEvent[] {
+  private itemStarted(item: Json, base: { threadId: string; turnId: string; agentId?: string }, startedAtMs?: number): AgentEvent[] {
     if (item.type === "subAgentActivity" && item.kind === "started") {
       const id = String(item.agentThreadId);
       // This describes the original spawn, even if that child has already finished.
@@ -504,11 +509,15 @@ export class CodexNormalizer {
     }
     if (item.type === "contextCompaction") return [{ ...base, type: "status", status: { state: "compacting" } }];
     const tool = codexTool(item);
-    return tool ? [{ ...base, type: "tool.started", itemId: String(item.id), tool, ...itemTimes(item, "started") }] : [];
+    if (!tool) return [];
+    if (startedAtMs !== undefined) remember(this.toolStarts, String(item.id), startedAtMs);
+    return [{ ...base, type: "tool.started", itemId: String(item.id), tool, ...times(startedAtMs) }];
   }
 
-  private itemCompleted(item: Json, base: { threadId: string; turnId: string; agentId?: string }, agentId?: string): AgentEvent[] {
+  private itemCompleted(item: Json, base: { threadId: string; turnId: string; agentId?: string }, agentId?: string, completedAtMs?: number): AgentEvent[] {
     const itemId = String(item.id);
+    const startedAtMs = time(item.startedAtMs) ?? this.toolStarts.get(itemId);
+    this.toolStarts.delete(itemId);
     switch (item.type) {
       case "agentMessage": {
         const text = String(item.text ?? "");
@@ -543,7 +552,7 @@ export class CodexNormalizer {
     }
     const tool = codexTool(item);
     if (!tool) return [];
-    const events: AgentEvent[] = [{ ...base, type: "tool.completed", itemId, tool, ...toolOutcome(item), ...itemTimes(item, "both") }];
+    const events: AgentEvent[] = [{ ...base, type: "tool.completed", itemId, tool, ...toolOutcome(item), ...times(startedAtMs, completedAtMs) }];
     if (item.type === "collabAgentToolCall") {
       if (item.tool === "spawnAgent") {
         // The spawn call can finish after a quick subagent has: that isn't it starting again.

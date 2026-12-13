@@ -52,6 +52,11 @@ test("Codex: a persistent-effort turn starts, streams and stops on interrupt", {
   const engine = new CodexEngine({ launch: { config: await quietConfig() } });
   let threadId: string | undefined;
   let turn: ReturnType<Awaited<ReturnType<CodexEngine["startThread"]>>["run"]> | undefined;
+  // The loop below waits on events. If none come, the test's own timeout wouldn't reach `finally`,
+  // so this stops the turn and the app-server first, which also ends the loop.
+  const watchdog = setTimeout(() => {
+    void Promise.resolve(turn?.interrupt()).catch(() => undefined).finally(() => engine.close().catch(() => undefined));
+  }, 150_000);
   try {
     const model = (await engine.models()).find((entry) => entry.id === PERSISTENT_MODEL);
     if (!model?.efforts.includes("persistent")) return t.skip(`${PERSISTENT_MODEL} does not list the persistent effort here`);
@@ -67,7 +72,6 @@ test("Codex: a persistent-effort turn starts, streams and stops on interrupt", {
         streamed = event.type;
         break;
       }
-      if (Date.now() - started > 180_000) break;
     }
     t.diagnostic(`First streamed event: ${streamed ?? "none"} after ${Date.now() - started} ms`);
     assert.ok(streamed, "the persistent turn should stream before it is interrupted");
@@ -76,6 +80,7 @@ test("Codex: a persistent-effort turn starts, streams and stops on interrupt", {
     t.diagnostic(`Ended ${result.status}${result.error ? ` (${result.error.kind}: ${result.error.message})` : ""} ${Date.now() - started} ms after starting`);
     assert.equal(result.status, "interrupted", result.error?.message);
   } finally {
+    clearTimeout(watchdog);
     await turn?.interrupt().catch(() => undefined);
     if (threadId) await engine.deleteThread(threadId, { cwd }).catch(() => undefined);
     await engine.close();

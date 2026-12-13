@@ -958,6 +958,8 @@ class CodexThread implements Thread {
   private access?: Access;
   private accessChanged = false;
   private mode?: ThreadMode;
+  /** The effort later turns use: the thread's, until a turn names another. */
+  private effort?: string;
   /** The mode last sent to Codex on this connection. */
   private appliedMode?: ThreadMode;
   private checkpoints?: Promise<CheckpointStore | undefined>;
@@ -978,6 +980,7 @@ class CodexThread implements Thread {
     this.normalizer = new CodexNormalizer(this.id);
     this.access = options.access;
     this.mode = options.mode;
+    this.effort = options.effort;
     this.requestedServiceTier = requestedTier(options);
   }
 
@@ -1407,7 +1410,9 @@ class CodexThread implements Thread {
       const tier = requestedTier(turnOptions);
       const requested = tier !== undefined ? tier : this.requestedServiceTier;
       turn.serviceTier = requested !== undefined ? tierSelection(requested) : undefined;
-      const effort = turnOptions.effort ?? this.options.effort;
+      // A turn's effort sticks, as on the other runtimes, rather than the thread's coming back on the next turn.
+      if (turnOptions.effort) this.effort = turnOptions.effort;
+      const effort = this.effort;
       const schema = turnOptions.outputSchema === null ? undefined : (turnOptions.outputSchema ?? this.options.outputSchema);
       turn.expectsOutput = schema !== undefined;
       const params: TurnStartParams = {

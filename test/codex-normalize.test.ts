@@ -256,6 +256,12 @@ test("a persistent turn's sleep is a builtin tool, and tool events carry Codex's
     threadId: T, turnId: "turn-1", type: "tool.completed", itemId: "s1",
     tool: { kind: "builtin", name: "sleep", input: { durationMs: 600_000 } }, isError: false, startedAtMs: 1_765_600_000_000, completedAtMs: 1_765_600_600_000,
   }]);
+  // Codex 0.177 always times the notification; the item's own times can be missing.
+  const startedOnly = n.normalize("item/started", { threadId: T, turnId: "turn-1", startedAtMs: 1_000, item: { type: "commandExecution", id: "c2", command: "ls", cwd: "/", status: "inProgress", startedAtMs: null } });
+  assert.equal(startedOnly[0]?.type === "tool.started" && startedOnly[0].startedAtMs, 1_000);
+  const completedOnly = n.normalize("item/completed", { threadId: T, turnId: "turn-1", completedAtMs: 4_500, item: { type: "commandExecution", id: "c2", command: "ls", cwd: "/", status: "completed", exitCode: 0 } });
+  assert.equal(completedOnly[0]?.type === "tool.completed" && completedOnly[0].startedAtMs, 1_000, "remembered from item/started");
+  assert.equal(completedOnly[0]?.type === "tool.completed" && completedOnly[0].completedAtMs, 4_500);
   // Older Codex records no times, and the fields stay absent.
   const command = n.normalize("item/completed", { threadId: T, turnId: "turn-1", item: { type: "commandExecution", id: "c1", command: "ls", cwd: "/", status: "completed", aggregatedOutput: "", exitCode: 0 } });
   assert.equal("startedAtMs" in command[0]!, false);

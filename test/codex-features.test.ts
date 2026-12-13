@@ -202,6 +202,21 @@ test("the persistent effort is listed, and reaches turn/start, the mode setting 
   await engine.close();
 });
 
+test("a turn's effort sticks for later turns, over the thread's", async () => {
+  const { spawn, children } = fakeSpawner(handlers());
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/work", effort: "low" });
+  const server = children[0]!;
+  for (const [index, effort] of [undefined, "persistent", undefined, "high"].entries()) {
+    const turn = thread.run("Go", effort ? { effort } : {});
+    await until(() => server.requests("turn/start").length === index + 1);
+    complete(server, await turn.id, "Done.");
+    await turn.result;
+  }
+  assert.deepEqual(server.requests("turn/start").map((params) => params.effort), ["low", "persistent", "persistent", "high"]);
+  await engine.close();
+});
+
 test("an output schema goes to turn/start and the reply comes back parsed", async () => {
   const { spawn, children } = fakeSpawner(handlers());
   const engine = new CodexEngine({ spawnProcess: spawn });
