@@ -52,7 +52,7 @@ if (result.status === "failed") handle(result.error?.kind);
 ## Rules that are easy to get wrong
 
 - **Model IDs differ by runtime.** `"haiku"` is a Claude model. Read `await engine.models()` rather than hard-coding a model for another runtime.
-- **`turn.result` never rejects.** Branch on `status` (`completed`, `interrupted`, `failed`) and `error.kind` (`usage-limit`, `rate-limit`, `auth`, `model`, `connection`, `context-window`, `limit`, `other`). `usage-limit` and `rate-limit` can carry `resetsAt`.
+- **`turn.result` never rejects.** Branch on `status` (`completed`, `interrupted`, `failed`) and `error.kind` (`usage-limit`, `rate-limit`, `auth`, `model`, `connection`, `context-window`, `limit`, `policy`, `deadline`, `other`). `usage-limit` and `rate-limit` can carry `resetsAt`. Don't retry `policy` unchanged.
 - **Requests block the turn.** With `access: "ask"`, every `request` event (approval, question or MCP elicitation) waits until its `respond()` is called. Unanswered ones are cancelled when the turn ends.
 - **Keep one engine per runtime** for the app's lifetime and call `engine.close()` on shutdown. `createEngine` starts nothing until first use.
 - **Each Claude thread is its own process.** Close threads you're done with (`thread.close()`).

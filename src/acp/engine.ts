@@ -1118,7 +1118,7 @@ class AcpThread implements Thread {
     if (stopReason === "end_turn") return this.finish(turn, { status: "completed" });
     if (stopReason === "refusal") {
       this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "notice", kind: "refusal", message: `${this.engine.name} declined this request.` });
-      return this.finish(turn, { status: "failed", error: { kind: "other", message: `${this.engine.name} declined this request.` } });
+      return this.finish(turn, { status: "failed", error: { kind: "policy", message: `${this.engine.name} declined this request.` } });
     }
     // max_tokens and max_turn_requests are the agent's own limits.
     this.finish(turn, { status: "failed", error: { kind: "limit", message: `${this.engine.name} stopped: ${stopReason}.` } });

@@ -39,6 +39,55 @@ test("Codex: service tiers separate thread acknowledgment from turn requests", {
   }
 });
 
+/** The only model whose catalogue lists `persistent`, as of Codex 0.177. */
+const PERSISTENT_MODEL = process.env.AGENT_ENGINES_CODEX_PERSISTENT_MODEL ?? "gpt-6.3-astra";
+
+/**
+ * A persistent turn can run for a day or more, so this one is interrupted as
+ * soon as it streams, and the engine is closed (which stops the app-server and
+ * the turn with it) however the test ends.
+ */
+test("Codex: a persistent-effort turn starts, streams and stops on interrupt", { skip: !LIVE && "set AGENT_ENGINES_LIVE=1", timeout: 240_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "agent-engines-live-persistent-"));
+  const engine = new CodexEngine({ launch: { config: await quietConfig() } });
+  let threadId: string | undefined;
+  let turn: ReturnType<Awaited<ReturnType<CodexEngine["startThread"]>>["run"]> | undefined;
+  // The loop below waits on events. If none come, the test's own timeout wouldn't reach `finally`,
+  // so this stops the turn and the app-server first, which also ends the loop.
+  const watchdog = setTimeout(() => {
+    void Promise.resolve(turn?.interrupt()).catch(() => undefined).finally(() => engine.close().catch(() => undefined));
+  }, 150_000);
+  try {
+    const model = (await engine.models()).find((entry) => entry.id === PERSISTENT_MODEL);
+    if (!model?.efforts.includes("persistent")) return t.skip(`${PERSISTENT_MODEL} does not list the persistent effort here`);
+    const thread = await engine.startThread({ cwd, model: PERSISTENT_MODEL, access: "read-only" });
+    threadId = thread.id;
+    turn = thread.run("First write one short sentence saying you have started. Then list the files in this folder.", { effort: "persistent" });
+    const started = Date.now();
+    let streamed: string | undefined;
+    for await (const event of turn) {
+      if (event.agentId) continue;
+      if (event.type === "turn.completed" || event.type === "turn.failed") break;
+      if (["text.delta", "text.done", "reasoning.delta", "reasoning.done", "tool.started", "plan.updated"].includes(event.type)) {
+        streamed = event.type;
+        break;
+      }
+    }
+    t.diagnostic(`First streamed event: ${streamed ?? "none"} after ${Date.now() - started} ms`);
+    assert.ok(streamed, "the persistent turn should stream before it is interrupted");
+    await turn.interrupt();
+    const result = await turn.result;
+    t.diagnostic(`Ended ${result.status}${result.error ? ` (${result.error.kind}: ${result.error.message})` : ""} ${Date.now() - started} ms after starting`);
+    assert.equal(result.status, "interrupted", result.error?.message);
+  } finally {
+    clearTimeout(watchdog);
+    await turn?.interrupt().catch(() => undefined);
+    if (threadId) await engine.deleteThread(threadId, { cwd }).catch(() => undefined);
+    await engine.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 /** Launch config that switches off the operator's own MCP servers, so a run starts none. */
 async function quietConfig(): Promise<Record<string, unknown>> {
   const config: Record<string, unknown> = {};

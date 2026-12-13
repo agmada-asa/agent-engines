@@ -134,6 +134,7 @@ export const CODEX_PROTOCOL_CONTRACT = {
       "contextCompaction",
       "plan",
       "exitedReviewMode",
+      "sleep",
     ],
     TurnStatus: ["completed", "failed", "interrupted", "inProgress"],
     CodexErrorInfo: ["usageLimitExceeded", "rateLimitExceeded", "serverOverloaded", "contextWindowExceeded", "unauthorized"],
