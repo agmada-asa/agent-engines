@@ -14,11 +14,11 @@ Read these before guessing at an API. Prefer the copy in `node_modules`, which m
 - `node_modules/agent-engines/docs/`: the user docs as Markdown (`guide/`, `runtimes/`, `reference/`). Links like `/guide/events` mean `docs/guide/events.md`.
 - `node_modules/agent-engines/dist/*.d.ts`: every type, with doc comments. `types.d.ts` has `AgentEvent`, `ThreadOptions` and the request types.
 - `node_modules/agent-engines/examples/`: a terminal chat, a web UI with approval buttons, and a Claude-to-Codex handoff.
-- Online: https://agmada-asa.github.io/agent-engines/llms-full.txt (all docs in one file).
+- Online: https://agent-engines.allenasa.com/llms-full.txt (all docs in one file).
 
 ## Adding it to a project
 
-Follow https://agmada-asa.github.io/agent-engines/guide/agent-setup.md (also `docs/guide/agent-setup.md` in the package). In short: Node 22+, ESM only, server-side only; `npm install agent-engines`; check `await engine.availability()` before anything else.
+Follow https://agent-engines.allenasa.com/guide/agent-setup.md (also `docs/guide/agent-setup.md` in the package). In short: Node 22+, ESM only, server-side only; `npm install agent-engines`; check `await engine.availability()` before anything else.
 
 Leave these to the person, and ask:
 

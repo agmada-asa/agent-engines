@@ -6,11 +6,12 @@ import { rewriteMarkdownLinks } from "./markdown-links";
 export default defineConfig({
   // Links in the Markdown copies for agents point at the published Markdown.
   async buildEnd(site) {
-    await rewriteMarkdownLinks(site.outDir, "https://agmada-asa.github.io/agent-engines");
+    await rewriteMarkdownLinks(site.outDir, "https://agent-engines.allenasa.com");
   },
   title: "agent-engines",
   description: "One TypeScript API for Codex, Claude and any agent that speaks ACP.",
-  base: "/agent-engines/",
+  // Served at the root of its own domain, agent-engines.allenasa.com (GitHub Pages custom domain).
+  base: "/",
   cleanUrls: true,
   lastUpdated: true,
   // Light and dark mode follow the system until the reader picks one with the toggle.
@@ -37,9 +38,9 @@ export default defineConfig({
     },
     plugins: [
       llmstxt({
-        domain: "https://agmada-asa.github.io",
+        domain: "https://agent-engines.allenasa.com",
         details:
-          "agent-engines is an npm package (Node 22+, ESM only) that runs Codex, Claude and ACP agents through one API of threads, turns and events. If you are a coding agent adding it to someone's project, follow [Set up with a coding agent](https://agmada-asa.github.io/agent-engines/guide/agent-setup.md) step by step.",
+          "agent-engines is an npm package (Node 22+, ESM only) that runs Codex, Claude and ACP agents through one API of threads, turns and events. If you are a coding agent adding it to someone's project, follow [Set up with a coding agent](https://agent-engines.allenasa.com/guide/agent-setup.md) step by step.",
       }),
     ],
   },

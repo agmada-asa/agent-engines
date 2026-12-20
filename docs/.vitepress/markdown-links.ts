@@ -1,6 +1,6 @@
 // vitepress-plugin-llms copies each page's links as written, such as
-// `/runtimes/acp` or `updates.md#acp-agents`. Read as raw Markdown, those point
-// outside the site (it lives under /agent-engines/) or at HTML pages. After the
+// `/runtimes/acp` or `updates.md#acp-agents`. Read as raw Markdown, those can't
+// be resolved without the site's address, or point at HTML pages. After the
 // build, this rewrites them in every generated .md file and llms-full.txt to
 // absolute links to the Markdown copies, keeping anchors.
 

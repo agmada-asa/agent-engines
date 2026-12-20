@@ -12,7 +12,7 @@ import {
 
 export * from "vitepress-plugin-llms/vitepress-components";
 
-const SETUP_GUIDE = "https://agmada-asa.github.io/agent-engines/guide/agent-setup.md";
+const SETUP_GUIDE = "https://agent-engines.allenasa.com/guide/agent-setup.md";
 
 export function setupPrompt(page: string): string {
   const reading = page === SETUP_GUIDE ? page : `${page} and the setup guide at ${SETUP_GUIDE}`;

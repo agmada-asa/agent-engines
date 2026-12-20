@@ -1,5 +1,6 @@
 # Builds the docs site from docs/ and publishes it to GitHub Pages.
-# Needs Settings > Pages > Source set to "GitHub Actions".
+# Needs Settings > Pages > Source set to "GitHub Actions", and the custom domain
+# agent-engines.allenasa.com set there (its DNS is a CNAME to agmada-asa.github.io).
 
 name: Docs
 
@@ -62,7 +63,7 @@ jobs:
     steps:
       - name: Every URL in llms.txt answers 200
         run: |
-          site="https://agmada-asa.github.io/agent-engines"
+          site="https://agent-engines.allenasa.com"
           check() {
             index=$(curl -fsS --max-time 20 "$site/llms.txt") || { echo "Couldn't fetch llms.txt."; return 1; }
             # Only each index entry's own link ("- [Title](url): description"),
