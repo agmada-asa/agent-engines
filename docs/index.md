@@ -4,13 +4,13 @@ head:
   - - meta
     - { property: "og:type", content: "website" }
   - - meta
-    - { property: "og:url", content: "https://agmada-asa.github.io/agent-engines/" }
+    - { property: "og:url", content: "https://agent-engines.allenasa.com/" }
   - - meta
     - { property: "og:title", content: "agent-engines · One API for coding agents" }
   - - meta
     - { property: "og:description", content: "Run Codex, Claude and any ACP agent from one TypeScript API." }
   - - meta
-    - { property: "og:image", content: "https://agmada-asa.github.io/agent-engines/og.png" }
+    - { property: "og:image", content: "https://agent-engines.allenasa.com/og.png" }
   - - meta
     - { property: "og:image:type", content: "image/png" }
   - - meta

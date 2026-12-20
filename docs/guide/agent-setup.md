@@ -9,9 +9,9 @@ You can ask the coding agent you already use to add agent-engines to your projec
 
 ```text
 Add agent-engines to this project. Follow the steps at
-https://agmada-asa.github.io/agent-engines/guide/agent-setup.md
+https://agent-engines.allenasa.com/guide/agent-setup.md
 The full docs are at
-https://agmada-asa.github.io/agent-engines/llms-full.txt
+https://agent-engines.allenasa.com/llms-full.txt
 ```
 
 The rest of this page is written for that agent.
@@ -104,7 +104,7 @@ For Codex or an ACP agent, swap the `createEngine` call and leave out `model` to
 
 ### 6. Wire it into the app
 
-Follow the patterns in [Getting started](https://agmada-asa.github.io/agent-engines/guide/getting-started.md), and start from the closest app in `node_modules/agent-engines/examples/` where one fits. The ones that are easy to get wrong:
+Follow the patterns in [Getting started](https://agent-engines.allenasa.com/guide/getting-started.md), and start from the closest app in `node_modules/agent-engines/examples/` where one fits. The ones that are easy to get wrong:
 
 - **One engine per runtime, kept for the life of the app.** `createEngine` starts nothing until first use. Call `engine.close()` on shutdown.
 - **Save `thread.id`** and use `engine.resumeThread(id, { cwd })` to continue a conversation later, with the same `cwd`.
@@ -112,17 +112,17 @@ Follow the patterns in [Getting started](https://agmada-asa.github.io/agent-engi
 - **`turn.result` never rejects.** Check `result.status` and `result.error.kind` rather than wrapping it in `try`.
 - **Answer `request` events.** With `access: "ask"`, a turn waits until the app answers each approval or question. Route them to the person through the app's UI. Don't auto-allow them unless the person asked for that.
 - **Check `capabilities()`** before using a feature that not every runtime has, such as goals, compaction or structured output. A missing one throws `UnsupportedFeatureError`.
-- **Untrusted input** (a public chatbot, text from the web) should use the [presets](https://agmada-asa.github.io/agent-engines/reference/api.md), such as `lockedDownThread()`.
+- **Untrusted input** (a public chatbot, text from the web) should use the [presets](https://agent-engines.allenasa.com/reference/api.md), such as `lockedDownThread()`.
 
 ### 7. Before you finish
 
-- If the app will be used by people other than its developer, point the person to [Sign-in and billing](https://agmada-asa.github.io/agent-engines/guide/sign-in.md). Providers' terms on subscription sign-ins in third-party products differ, and it's their decision.
+- If the app will be used by people other than its developer, point the person to [Sign-in and billing](https://agent-engines.allenasa.com/guide/sign-in.md). Providers' terms on subscription sign-ins in third-party products differ, and it's their decision.
 - Tell the person which runtimes are set up, which aren't and why, and where the engine is created in their code.
 
 ## Docs for agents
 
 - **In the package.** `node_modules/agent-engines/` has these docs as Markdown in `docs/`, runnable apps in `examples/` (a terminal chat, a web UI with approval buttons, a Claude-to-Codex handoff), and doc comments on every type in `dist/*.d.ts`. They match the installed version, so prefer them.
 - **A skill.** [skills/agent-engines/SKILL.md](https://github.com/agmada-asa/agent-engines/blob/main/skills/agent-engines/SKILL.md) gives an agent the core pattern and the rules that are easy to get wrong. For Claude Code, copy the `skills/agent-engines` folder into the project's `.claude/skills/`. Other agents that read Agent Skills take the same folder.
-- [llms.txt](https://agmada-asa.github.io/agent-engines/llms.txt): an index of every page.
-- [llms-full.txt](https://agmada-asa.github.io/agent-engines/llms-full.txt): all the docs in one file.
-- Add `.md` to any page's address for its Markdown, such as [this page](https://agmada-asa.github.io/agent-engines/guide/agent-setup.md).
+- [llms.txt](https://agent-engines.allenasa.com/llms.txt): an index of every page.
+- [llms-full.txt](https://agent-engines.allenasa.com/llms-full.txt): all the docs in one file.
+- Add `.md` to any page's address for its Markdown, such as [this page](https://agent-engines.allenasa.com/guide/agent-setup.md).

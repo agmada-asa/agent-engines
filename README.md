@@ -8,7 +8,7 @@
 
 Every coding agent has its own interface. Codex has a JSON-RPC app-server, Claude has the Agent SDK, and others use the Agent Client Protocol. agent-engines puts them behind one set of threads, turns and events, so your app can support several agents, or move between them, without a separate integration for each.
 
-**[Read the documentation](https://agmada-asa.github.io/agent-engines/)**
+**[Read the documentation](https://agent-engines.allenasa.com/)**
 
 ```ts
 import { createEngine } from "agent-engines";
@@ -31,7 +31,7 @@ for await (const event of turn) {
 - **Plan mode, structured output and code review**, wherever the runtime supports them.
 - **Portable conversations.** Export a conversation from one runtime and continue it on another.
 - **Runtime management.** Check versions, update the CLIs and read plan limits without spending a turn.
-- **Codex speed tiers.** List the account's available tiers and request one explicitly, including Ultrafast. [Requested and accepted settings](https://agmada-asa.github.io/agent-engines/guide/models#requested-and-accepted-tiers) stay distinct from inference confirmation.
+- **Codex speed tiers.** List the account's available tiers and request one explicitly, including Ultrafast. [Requested and accepted settings](https://agent-engines.allenasa.com/guide/models#requested-and-accepted-tiers) stay distinct from inference confirmation.
 - **Honest about differences.** `capabilities()` says what a runtime can do, and a method it can't run throws an error rather than quietly doing something else.
 
 ## Supported runtimes
@@ -50,16 +50,16 @@ Requires Node 22 or later. ESM only.
 npm install agent-engines
 ```
 
-Next, follow [Getting started](https://agmada-asa.github.io/agent-engines/guide/getting-started).
+Next, follow [Getting started](https://agent-engines.allenasa.com/guide/getting-started).
 
 There are runnable [examples](examples) of a terminal chat, a web UI with approval buttons, and a Claude-to-Codex handoff.
 
 ## For coding agents
 
-- To have your agent set it up, point it at [Set up with a coding agent](https://agmada-asa.github.io/agent-engines/guide/agent-setup.md).
+- To have your agent set it up, point it at [Set up with a coding agent](https://agent-engines.allenasa.com/guide/agent-setup.md).
 - The [agent-engines skill](skills/agent-engines/SKILL.md) gives Claude Code and other agents the core pattern and the mistakes to avoid. Copy the folder into `.claude/skills/`.
 - The npm package includes the docs as Markdown, the examples and the skill, so an agent can read them in `node_modules/agent-engines/`.
-- The whole docs site is in [llms-full.txt](https://agmada-asa.github.io/agent-engines/llms-full.txt).
+- The whole docs site is in [llms-full.txt](https://agent-engines.allenasa.com/llms-full.txt).
 
 ## What it leaves to you
 
@@ -69,7 +69,7 @@ agent-engines covers provider mechanics only. Which tools an agent may use, who 
 
 By default it uses the sign-ins from `codex login` and `claude`, and refuses to run on an API key, so turns are never billed per token by accident. Set `requireSubscription: false` to allow API keys.
 
-**If you're building something for other people, read [Sign-in and billing](https://agmada-asa.github.io/agent-engines/guide/sign-in) first:** providers set their own terms on using subscription logins in third-party products, and those terms aren't always clear.
+**If you're building something for other people, read [Sign-in and billing](https://agent-engines.allenasa.com/guide/sign-in) first:** providers set their own terms on using subscription logins in third-party products, and those terms aren't always clear.
 
 ## Project status
 
