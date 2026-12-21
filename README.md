@@ -40,7 +40,7 @@ for await (const event of turn) {
 | --- | --- | --- |
 | **Codex** | `codex app-server` over stdio | The `codex` CLI |
 | **Claude** | [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) | Nothing extra; the SDK bundles Claude Code |
-| **ACP agents** | [Agent Client Protocol](https://agentclientprotocol.com) v1 over stdio | The agent's command, such as `opencode acp` or `gemini --acp` |
+| **ACP agents** | [Agent Client Protocol](https://agentclientprotocol.com) v1 over stdio | The agent's command, such as `opencode acp` or `agy acp` (Antigravity) |
 
 ## Install
 
