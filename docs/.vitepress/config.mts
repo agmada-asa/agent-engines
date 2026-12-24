@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vitepress";
+import { defineConfig, type HeadConfig } from "vitepress";
 import llmstxt, { copyOrDownloadAsMarkdownButtons } from "vitepress-plugin-llms";
 import { rewriteMarkdownLinks } from "./markdown-links";
 
@@ -20,6 +20,26 @@ export default defineConfig({
     ["meta", { name: "theme-color", media: "(prefers-color-scheme: light)", content: "#f3f0e8" }],
     ["meta", { name: "theme-color", media: "(prefers-color-scheme: dark)", content: "#0d0c0a" }],
   ],
+  // Link previews for chat apps and social sites: one picture (public/og.png), each page's own title and description.
+  transformHead({ page, title, description }) {
+    const home = page === "index.md";
+    const openGraph = {
+      "og:type": "website",
+      "og:site_name": "agent-engines",
+      "og:url": `https://agent-engines.allenasa.com/${home ? "" : page.replace(/\.md$/, "")}`,
+      "og:title": home ? "agent-engines · One API for coding agents" : title,
+      "og:description": home ? "Run Codex, Claude and any ACP agent from one TypeScript API." : description,
+      "og:image": "https://agent-engines.allenasa.com/og.png",
+      "og:image:type": "image/png",
+      "og:image:width": "1200",
+      "og:image:height": "630",
+      "og:image:alt": "agent-engines: One API for coding agents, with logos for Claude, Antigravity, Codex and OpenCode.",
+    };
+    return [
+      ...Object.entries(openGraph).map(([property, content]): HeadConfig => ["meta", { property, content }]),
+      ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ];
+  },
   markdown: {
     config(md) {
       md.use(copyOrDownloadAsMarkdownButtons, { showDownload: false });
