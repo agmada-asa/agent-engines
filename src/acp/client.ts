@@ -73,7 +73,9 @@ export class AcpClient {
   private readonly notificationListeners = new Set<(method: string, params: unknown) => void>();
   private readonly closeListeners = new Set<(error: Error) => void>();
   private readonly decoder = new StringDecoder("utf8");
-  private buffer = "";
+  /** The line being read, in the pieces it arrived in: joined once at its end, so a long line stays cheap. */
+  private lineParts: string[] = [];
+  private lineLength = 0;
   private stderrTail = "";
   private closed = false;
 
@@ -161,15 +163,28 @@ export class AcpClient {
 
   private receive(chunk: Buffer | string): void {
     if (this.closed) return;
-    this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
-    let newline = this.buffer.indexOf("\n");
-    while (newline >= 0 && !this.closed) {
-      const line = this.buffer.slice(0, newline).replace(/\r$/u, "");
-      this.buffer = this.buffer.slice(newline + 1);
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    let start = 0;
+    let newline = text.indexOf("\n");
+    while (newline >= 0) {
+      this.lineParts.push(text.slice(start, newline));
+      const line = this.lineParts.join("");
+      this.lineParts = [];
+      this.lineLength = 0;
+      // Whitespace around the message, a carriage return included, means nothing in JSON.
       if (line.trim()) this.handleLine(line);
-      newline = this.buffer.indexOf("\n");
+      // Handling a line can close the connection.
+      if (this.closed) return;
+      start = newline + 1;
+      newline = text.indexOf("\n", start);
     }
-    if (this.buffer.length > MAX_LINE_BYTES) this.shutdown(new RuntimeProtocolError("An ACP message was larger than the limit."));
+    const rest = text.slice(start);
+    if (!rest) return;
+    this.lineParts.push(rest);
+    this.lineLength += rest.length;
+    if (this.lineLength <= MAX_LINE_BYTES) return;
+    this.lineParts = [];
+    this.shutdown(new RuntimeProtocolError("An ACP message was larger than the limit."));
   }
 
   private handleLine(line: string): void {
