@@ -140,6 +140,24 @@ test("a snapshot has an edit made in the same second as the commit, at the same 
   assert.equal(execFileSync("git", ["cat-file", "blob", `${tree}:tracked.txt`], { cwd: dir, encoding: "utf8" }), "after!\n");
 });
 
+test("a snapshot has a flagged file's edit even when git has since recorded the file as up to date", async () => {
+  for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+    const dir = await repository();
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    await new Promise((resolve) => setTimeout(resolve, 1_010 - (Date.now() % 1_000)));
+    for (const file of ["tracked.txt", "other.txt"]) await writeFile(join(dir, file), "before\n");
+    git("add", ".");
+    git("commit", "-qm", "same second");
+    git("update-index", flag, "tracked.txt");
+    await writeFile(join(dir, "tracked.txt"), "after!\n");
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    // A new time on another file has git write the index again, now later than the edit.
+    await writeFile(join(dir, "other.txt"), "before\n");
+    git("status");
+    assert.equal(git("cat-file", "blob", `${await snapshotTree(dir)}:tracked.txt`), "after!\n", flag);
+  }
+});
+
 test("snapshots leave a split index's shared part alone, so the repository's own index can still be read", async () => {
   const dir = await repository();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });

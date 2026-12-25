@@ -24,15 +24,16 @@ import type { FileChange } from "./types.ts";
 const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
 
 /**
- * For git commands on a private index. A copy of a split index would have git write new shared parts into
- * the repository's own git folder, and expire old ones there, including the one its own index needs.
+ * Settings for git commands on a private index. A copy of a split index would have git write new shared
+ * parts into the repository's own git folder, and expire old ones there, including the one its own index
+ * needs. `core.ignoreStat` would mark every entry written as one whose changes git overlooks.
  */
-const WHOLE_INDEX = ["-c", "core.splitIndex=false"];
+const PRIVATE_INDEX = ["-c", "core.splitIndex=false", "-c", "core.ignoreStat=false"];
 
 /** Runs git in `cwd`, giving it `input` to read; rejects with its stderr. `env` is given only for a private index. Paths are literal, so a file named `[id].tsx` is not a glob. */
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", env === process.env ? args : [...WHOLE_INDEX, ...args], { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", env === process.env ? args : [...PRIVATE_INDEX, ...args], { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(new AgentEngineError(`git ${args[0]} failed: ${String(stderr || error.message).trim()}`, { cause: error }));
       else resolve(stdout);
     });
@@ -64,17 +65,13 @@ async function copyIndex(repository: { top: string; gitDir: string }, index: str
     await copyFile(own, index);
     const seconds = Number(mtimeNs / 1000n - 2n) / 1e6;
     await utimes(index, seconds, seconds);
-    // Flags the user set to make git overlook a file's changes would hide them from the snapshot too.
-    const overlooked: string[] = [];
-    const skipped: string[] = [];
-    for (const entry of (await git(repository.top, ["ls-files", "-v", "-z"], env)).split("\0")) {
-      if (/^[a-z]/u.test(entry)) overlooked.push(entry.slice(2));
-      if (/^S/iu.test(entry)) skipped.push(entry.slice(2));
-    }
-    // A sparse checkout marks the files it leaves out the same way. Clearing those is safe only because `git add -u`
-    // leaves paths outside its patterns alone, rather than recording them as deleted.
-    if (overlooked.length) await git(repository.top, ["update-index", "--no-assume-unchanged", "-z", "--stdin"], env, overlooked.join("\0"));
-    if (skipped.length) await git(repository.top, ["update-index", "--no-skip-worktree", "-z", "--stdin"], env, skipped.join("\0"));
+    // Files the user flagged for git to overlook (a lower-case letter, or `S`) would be missing their changes here
+    // too. Git doesn't keep a true record of a flagged file's size and time either, so those entries are written
+    // again with neither flag nor record, and the files are read.
+    const flagged = (await git(repository.top, ["ls-files", "-v", "-s", "-z"], env)).split("\0").filter((entry) => /^[a-zS]/u.test(entry));
+    // A sparse checkout marks the files it leaves out the same way. Writing those again is safe only because
+    // `git add -u` leaves paths outside its patterns alone, rather than recording them as deleted.
+    if (flagged.length) await git(repository.top, ["update-index", "-z", "--index-info"], env, flagged.map((entry) => `${entry.slice(2)}\0`).join(""));
     return true;
   } catch {
     return false;
