@@ -17,9 +17,7 @@ await thread.rewind(turns[1].id, { files: true });
 await thread.run("The edited prompt");
 ```
 
-`listThreads({ cwd, search, limit, archived })` lists threads newest first, including ones started outside this library. `limit` defaults to 50, and `archived` (Codex) lists archived threads instead of active ones. Codex leaves subagents out.
-
-Codex answers from its thread database, as its own client does, so a list or a search is quick however many threads are stored. It reads the session files themselves, which can take seconds, for archived threads and when the database knows of no thread to list. So a session file copied in by hand, while Codex has other threads for that folder, is not listed until Codex next reads the files; `resumeThread` opens it either way.
+`listThreads({ cwd, search, limit, archived })` lists threads newest first, including ones started outside this library. `limit` defaults to 50, and `archived` (Codex) lists archived threads instead of active ones. Codex leaves subagents out, and answers from its thread database, as its own client does, so a list or a search is quick however many threads are stored. It reads the session files themselves, which can take seconds, for archived threads, and when the database can't be read or has no thread to list. So a session file copied in by hand, while Codex has other threads for that folder, is not listed until Codex next reads the files; `resumeThread` opens it either way. A search can also miss a title that only an old Codex's session files hold.
 
 A long Codex history is read in pages, with fewer turns in each when they're large. Codex sends a page as one message, and the engine reads messages up to 32 MB. If a single turn is larger than that, `history()`, `readThread()` and `rewind()` reject for that thread, and turns running on other threads carry on.
 

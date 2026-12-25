@@ -102,9 +102,12 @@ test("listThreads leaves subagents out and maps each thread", async () => {
 
 test("listThreads asks Codex's database, and has the session files read only when it may not know", async () => {
   /** Threads the fake's database knows of, and those only its session files hold. */
-  let database = ["t1"];
+  let database: string[] | undefined = ["t1"];
   const { spawn, children } = fakeSpawner(handlers({
-    "thread/list": (params: any) => ({ data: (params.useStateDbOnly ? database : ["t1", "on-disk"]).map((id) => threadRecord(id)), nextCursor: null }),
+    "thread/list": (params: any) => {
+      if (params.useStateDbOnly && !database) throw new Error("state DB unavailable for filtered thread listing");
+      return { data: (params.useStateDbOnly ? database! : ["t1", "on-disk"]).map((id) => threadRecord(id)), nextCursor: null };
+    },
   }));
   const engine = new CodexEngine({ spawnProcess: spawn });
   const ids = async (options?: Parameters<typeof engine.listThreads>[0]) => (await engine.listThreads(options)).map((thread) => thread.id);
@@ -126,6 +129,9 @@ test("listThreads asks Codex's database, and has the session files read only whe
   assert.deepEqual(databaseOnly(), [true, false]);
   assert.deepEqual(await ids({ search: "nothing like it" }), [], "a search that matches nothing is not");
   assert.deepEqual(databaseOnly(), [true]);
+  database = undefined;
+  assert.deepEqual(await ids({ search: "disk" }), ["t1", "on-disk"], "a database that can't be read is not the end of it");
+  assert.deepEqual(databaseOnly(), [true, false]);
   await engine.close();
 });
 

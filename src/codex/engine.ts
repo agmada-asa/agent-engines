@@ -563,11 +563,15 @@ export class CodexEngine implements Engine {
     };
     // By default Codex reads its session files on every call, which takes seconds on a large store. Its
     // database answers at once, and Codex's own client uses it the same way: the files are read for
-    // archived threads, which the database can miss, and when it knows of no thread. A search that
-    // matches nothing is an ordinary answer, so it stays with the database.
+    // archived threads, which the database can miss, when it can't be read, and when it knows of no
+    // thread. A search that matches nothing stays with the database: people type searches a letter at
+    // a time, and reading the files would add seconds to each one with no match.
     if (archived) return list(false);
-    const known = await list(true);
-    return known.length || options.search ? known : list(false);
+    const known = await list(true).catch((error: unknown) => {
+      if (error instanceof CodexRpcError) return undefined;
+      throw error;
+    });
+    return known && (known.length || options.search) ? known : list(false);
   }
 
   async readThread(threadId: string, _options: { cwd: string }): Promise<ThreadHistory> {
