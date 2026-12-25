@@ -376,14 +376,12 @@ test("a second Codex rewind that overlaps the first undoes no more than it was a
   await engine.close();
 });
 
-test("Codex rewinds asked for together on one thread undo each dropped turn once, through either handle", async () => {
-  const dir = await folder("codex-edits");
-  const file = join(dir, "notes.txt");
-  // Every turn appends the same line, so undoing one twice would take a kept turn's line away.
-  const lines = (count: number) => "same line\n".repeat(count);
-  await writeFile(file, lines(31));
+const lines = (count: number) => "same line\n".repeat(count);
+
+/** A Codex thread of 30 turns that each append the same line to `file`, so undoing one twice takes a kept turn's line away. */
+function sameLineThread(file: string) {
   const turns = Array.from({ length: 30 }, (_, at) => at + 1);
-  const { spawn } = fakeSpawner({
+  return {
     ...codexHandlers(() => []),
     "thread/resume": () => ({ thread: { id: "t1" }, model: "gpt-6-luna" }),
     "thread/turns/list": ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
@@ -396,7 +394,61 @@ test("Codex rewinds asked for together on one thread undo each dropped turn once
       turns.splice(turns.indexOf(Number(beforeTurnId.slice(5))));
       return {};
     },
+  };
+}
+
+test("a Codex rewind asked for before a turn started doesn't drop that turn", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const reverts: unknown[] = [];
+  const { spawn } = fakeSpawner({
+    ...sameLineThread(file),
+    "thread/revert": (params: unknown) => (reverts.push(params), {}),
+    "turn/start": () => ({ turn: { id: "turn-31", items: [], status: "inProgress" } }),
   });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.resumeThread("t1", { cwd: dir });
+  const rewinds = Promise.allSettled([thread.rewind("turn-28", { files: true }), thread.rewind("turn-20")]);
+  const turn = thread.run("a new prompt");
+  for (const rewind of await rewinds) assert.match(String((rewind as PromiseRejectedResult).reason), /A turn is running/u);
+  assert.deepEqual(reverts, []);
+  assert.equal(await readFile(file, "utf8"), lines(31));
+  assert.equal(await turn.id, "turn-31");
+  await engine.close();
+});
+
+test("when Codex keeps the turns of a rewind that put files back, the ones waiting don't undo those edits again", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const handlers = sameLineThread(file);
+  let refused = false;
+  const { spawn } = fakeSpawner({
+    ...handlers,
+    "thread/revert": (params: any) => {
+      if (refused) return handlers["thread/revert"](params);
+      refused = true;
+      throw new Error("revert refused");
+    },
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.resumeThread("t1", { cwd: dir });
+  const [first, second, chat, last] = await Promise.allSettled([
+    thread.rewind("turn-28", { files: true }), thread.rewind("turn-10", { files: true }), thread.rewind("turn-29"), thread.rewind("turn-5", { files: true }),
+  ]);
+  assert.ok((first as PromiseRejectedResult).reason instanceof ConversationRevertError);
+  for (const waiting of [second, last]) assert.match(String((waiting as PromiseRejectedResult).reason), /its turns are still on the thread, so this one changed nothing/u);
+  assert.equal(chat.status, "fulfilled", "a rewind of the conversation alone still goes ahead");
+  assert.equal(await readFile(file, "utf8"), lines(28), "only the first rewind's turns are undone, and once");
+  await engine.close();
+});
+
+test("Codex rewinds asked for together on one thread undo each dropped turn once, through either handle", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const { spawn } = fakeSpawner(sameLineThread(file));
   const engine = new CodexEngine({ spawnProcess: spawn });
   const [one, other] = [await engine.resumeThread("t1", { cwd: dir }), await engine.resumeThread("t1", { cwd: dir })];
   const [late, early, gone] = await Promise.allSettled([one.rewind("turn-28", { files: true }), other.rewind("turn-10", { files: true }), one.rewind("turn-20", { files: true })]);
