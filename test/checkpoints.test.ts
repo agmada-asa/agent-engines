@@ -127,6 +127,22 @@ test("a snapshot has every change in the folder, including the ones git was told
   assert.deepEqual(await readFile(join(dir, ".git", "index")), index, "the repository's own index is as it was");
 });
 
+test("a snapshot of a sparse checkout keeps the files it leaves out, and has the changes to a file the user marked", async () => {
+  const dir = await repository();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  for (const folder of ["in", "out"]) {
+    await mkdir(join(dir, folder));
+    for (const file of ["kept.txt", "marked.txt"]) await writeFile(join(dir, folder, file), "before\n");
+  }
+  git("add", ".");
+  git("commit", "-qm", "files");
+  git("sparse-checkout", "set", "--cone", "in");
+  git("update-index", "--skip-worktree", "in/marked.txt");
+  await rm(join(dir, "in", "marked.txt"));
+  const files = git("ls-tree", "-r", "--name-only", await snapshotTree(dir)).split("\n").filter((path) => path.includes("/"));
+  assert.deepEqual(files, ["in/kept.txt", "out/kept.txt", "out/marked.txt"]);
+});
+
 test("a snapshot is still taken when the repository's index can't be read, or is in the middle of a merge", async () => {
   const dir = await repository();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
