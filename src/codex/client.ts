@@ -91,7 +91,10 @@ export class CodexResponseTooLargeError extends AgentEngineError {
   }
 }
 
-/** The start of a JSON-RPC answer, as the app-server writes it: its request's id, then the result or error. */
+/**
+ * The start of a JSON-RPC answer, as the app-server writes it: its request's id, then the result. It writes
+ * an error the other way round, so one of those over the limit isn't matched and closes the connection.
+ */
 const RESPONSE_START = /^\s*\{\s*"id"\s*:\s*(\d+)\s*,\s*"(?:result|error)"\s*:/u;
 
 /** Launch flags for the child; nothing is switched off unless asked. */
