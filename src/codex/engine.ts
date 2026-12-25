@@ -25,7 +25,7 @@ import {
 import { CheckpointStore, restoreTree, reverseChanges, snapshotTree } from "../checkpoints.ts";
 import { attachedFilesNote, privateTempDir, saveAttachment } from "../files.ts";
 import { responsesItems } from "../handoff.ts";
-import { TurnHandle, emitTo, inputParts, parseOutput } from "../turn.ts";
+import { TurnHandle, closeThreads, emitTo, inputParts, parseOutput } from "../turn.ts";
 import type {
   Access,
   AgentEvent,
@@ -680,7 +680,7 @@ export class CodexEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const thread of [...this.threads]) await thread.close().catch(() => undefined);
+    await closeThreads(this.threads);
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;

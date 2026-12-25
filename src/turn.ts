@@ -131,6 +131,25 @@ export function parseOutput(text: string): unknown {
   return undefined;
 }
 
+/** Waits for `work` to settle, for at most `ms`. Never rejects. */
+export async function bounded(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  await Promise.race([work.then(() => undefined, () => undefined), limit]);
+  clearTimeout(timer);
+}
+
+/** Longest a closing engine waits for its runtime to hear about its threads, before stopping the runtime anyway. */
+const CLOSE_LIMIT_MS = 5_000;
+
+/** Closes an engine's threads together, for as long as an engine may take to close. */
+export function closeThreads(threads: Iterable<{ close(): Promise<void> }>): Promise<void> {
+  return bounded(Promise.allSettled([...threads].map((thread) => thread.close())), CLOSE_LIMIT_MS);
+}
+
 /** Delivers an event to thread listeners, isolating listener failures. */
 export function emitTo(listeners: Iterable<(event: AgentEvent) => void>, event: AgentEvent): void {
   for (const listener of listeners) {
