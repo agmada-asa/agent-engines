@@ -16,6 +16,7 @@ import {
   AgentEngineError,
   ConversationRevertError,
   RuntimeAuthError,
+  RuntimeConnectionError,
   RuntimeCompatibilityError,
   RuntimeModelSubstitutionError,
   SteerRejectedError,
@@ -440,6 +441,12 @@ export class CodexEngine implements Engine {
 
   constructor(readonly options: CodexEngineOptions = {}) {}
 
+  /**
+   * For a request OpenAI's servers have to answer. When one times out, the connection stays open for the
+   * turns running on it; with none running it's closed, so an app-server that is stuck gets replaced.
+   */
+  private readonly whileTurnsRun = { keepOpen: () => [...this.threads].some((thread) => thread.activeTurn !== undefined) };
+
   async availability(): Promise<Availability> {
     let client: CodexClient;
     try {
@@ -454,7 +461,7 @@ export class CodexEngine implements Engine {
         ? { provider: "codex", ready: false, reason: "missing-executable", message: "Codex is not installed. Install it with `npm install -g @openai/codex`." }
         : { provider: "codex", ready: false, reason: "probe-failed", message: `Codex did not start: ${(error as Error)?.message ?? "unknown error"}` };
     }
-    const account = await client.request<GetAccountResponse>("account/read", {}, { asksNetwork: true }).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, this.whileTurnsRun).catch(() => undefined);
     return { ...accountAvailability(account, this.options.requireSubscription !== false), version: client.serverVersion };
   }
 
@@ -485,10 +492,14 @@ export class CodexEngine implements Engine {
 
   async usage(): Promise<UsageReport> {
     const client = await this.connection();
-    const account = await client.request<GetAccountResponse>("account/read", {}, { asksNetwork: true }).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, this.whileTurnsRun).catch((error: unknown) => {
+      // One timeout is enough to wait for; the limits come over the same network.
+      if (error instanceof RuntimeConnectionError) throw error;
+      return undefined;
+    });
     const plan = account?.account?.type === "chatgpt" ? String(account.account.planType) : undefined;
     if (account?.account && account.account.type !== "chatgpt") return { provider: "codex", checkedAt: new Date(), available: false, windows: [] };
-    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {}, { asksNetwork: true });
+    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {}, this.whileTurnsRun);
     return codexUsage(limits, plan);
   }
 
