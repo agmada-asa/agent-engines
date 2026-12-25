@@ -23,10 +23,16 @@ import type { FileChange } from "./types.ts";
 /** Untracked files larger than this are left out of a snapshot, as Codex did. */
 const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
 
-/** Runs git in `cwd`, giving it `input` to read; rejects with its stderr. Paths are literal, so a file named `[id].tsx` is not a glob. */
+/**
+ * For git commands on a private index. A copy of a split index would have git write new shared parts into
+ * the repository's own git folder, and expire old ones there, including the one its own index needs.
+ */
+const WHOLE_INDEX = ["-c", "core.splitIndex=false"];
+
+/** Runs git in `cwd`, giving it `input` to read; rejects with its stderr. `env` is given only for a private index. Paths are literal, so a file named `[id].tsx` is not a glob. */
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", args, { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", env === process.env ? args : [...WHOLE_INDEX, ...args], { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(new AgentEngineError(`git ${args[0]} failed: ${String(stderr || error.message).trim()}`, { cause: error }));
       else resolve(stdout);
     });

@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -125,6 +125,37 @@ test("a snapshot has every change in the folder, including the ones git was told
   const tree = await snapshotTree(dir);
   for (const file of [...files, "new.txt"]) assert.equal(git("cat-file", "blob", `${tree}:${file}`), "after!\n", file);
   assert.deepEqual(await readFile(join(dir, ".git", "index")), index, "the repository's own index is as it was");
+});
+
+test("a snapshot has an edit made in the same second as the commit, at the same length", async () => {
+  const dir = await repository();
+  // Early in a second, so the commit and the edit fall in the same one.
+  await new Promise((resolve) => setTimeout(resolve, 1_010 - (Date.now() % 1_000)));
+  await writeFile(join(dir, "tracked.txt"), "before\n");
+  execFileSync("git", ["commit", "-qam", "same second"], { cwd: dir });
+  await writeFile(join(dir, "tracked.txt"), "after!\n");
+  // Git tells the two apart only by the index being no newer than the file, which a copy made later has to keep.
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  const tree = await snapshotTree(dir);
+  assert.equal(execFileSync("git", ["cat-file", "blob", `${tree}:tracked.txt`], { cwd: dir, encoding: "utf8" }), "after!\n");
+});
+
+test("snapshots leave a split index's shared part alone, so the repository's own index can still be read", async () => {
+  const dir = await repository();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  for (let index = 0; index < 50; index += 1) await writeFile(join(dir, `file-${index}.txt`), "x\n");
+  git("add", ".");
+  git("commit", "-qm", "files");
+  git("config", "splitIndex.sharedIndexExpire", "now");
+  git("update-index", "--split-index");
+  const shared = async () => (await readdir(join(dir, ".git"))).filter((name) => name.startsWith("sharedindex."));
+  const before = await shared();
+  assert.equal(before.length, 1);
+  // Enough new files for git to write the shared part afresh.
+  for (let index = 0; index < 25; index += 1) await writeFile(join(dir, `new-${index}.txt`), "x\n");
+  for (let count = 0; count < 3; count += 1) await snapshotTree(dir);
+  assert.deepEqual(await shared(), before);
+  assert.equal(git("ls-files").trim().split("\n").includes("file-49.txt"), true);
 });
 
 test("a snapshot of a sparse checkout keeps the files it leaves out, and has the changes to a file the user marked", async () => {
