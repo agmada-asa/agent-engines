@@ -65,7 +65,8 @@ async function copyIndex(repository: { top: string; gitDir: string }, index: str
       if (/^[a-z]/u.test(entry)) overlooked.push(entry.slice(2));
       if (/^S/iu.test(entry)) skipped.push(entry.slice(2));
     }
-    // A sparse checkout marks the files it leaves out the same way; `read-tree` marks those again from its patterns.
+    // A sparse checkout marks the files it leaves out the same way. Clearing those is safe only because `git add -u`
+    // leaves paths outside its patterns alone, rather than recording them as deleted.
     if (overlooked.length) await git(repository.top, ["update-index", "--no-assume-unchanged", "-z", "--stdin"], env, overlooked.join("\0"));
     if (skipped.length) await git(repository.top, ["update-index", "--no-skip-worktree", "-z", "--stdin"], env, skipped.join("\0"));
     return true;
