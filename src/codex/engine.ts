@@ -431,6 +431,8 @@ async function agentRoles(agents: NonNullable<ThreadOptions["agents"]>): Promise
 export class CodexEngine implements Engine {
   readonly provider = "codex" as const;
   private client?: Promise<CodexClient>;
+  /** Stops the newest app-server, whether or not it has finished starting. */
+  private stopping?: AbortController;
   private readonly threads = new Set<CodexThread>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly logins = new Map<string, (outcome: { success: boolean; error?: string }) => void>();
@@ -681,6 +683,8 @@ export class CodexEngine implements Engine {
   async close(): Promise<void> {
     this.closed = true;
     await closeThreads(this.threads);
+    // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
+    this.stopping?.abort();
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;
@@ -730,7 +734,9 @@ export class CodexEngine implements Engine {
   }
 
   private async connect(): Promise<CodexClient> {
+    this.stopping = new AbortController();
     const client = await CodexClient.connect({
+      signal: this.stopping.signal,
       cwd: this.options.cwd ?? homedir(),
       env: codexEnvironment(this.options),
       ...(this.options.executable ? { executable: this.options.executable } : {}),
