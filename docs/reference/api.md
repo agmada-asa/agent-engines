@@ -71,6 +71,7 @@ Related: `LOCKED_DOWN_CODEX_FEATURES`, `configuredMcpServerNames()`, `readConfig
 - Compatibility: `checkMinimumVersion()`, `codexVersionIncompatibility()`, `diffModelCatalog()`, `hasModelCatalogDrift()`
 - Launching Codex yourself: `appServerArgs()`, with the `SpawnCodexProcess` and `SpawnAcpProcess` options
 - JSON-RPC errors a call can throw: `CodexRpcError`, `AcpRpcError`
+- Codex's answer was over 32 MB, as one very large turn can be: `CodexResponseTooLargeError`
 
 ## Constants
 

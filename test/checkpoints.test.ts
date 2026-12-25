@@ -2,11 +2,13 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CheckpointStore, gitRepository, restoreTree, reverseChanges, reverseDiff, snapshotTree } from "../src/checkpoints.ts";
+import { CodexResponseTooLargeError } from "../src/codex/client.ts";
 import { CodexEngine } from "../src/codex/engine.ts";
 import { ConversationRevertError } from "../src/errors.ts";
 import { unifiedDiff, wholeFileDiff } from "../src/diff.ts";
@@ -330,28 +332,78 @@ test("Codex rewind with files undoes recorded edits when there is no snapshot", 
   await engine.close();
 });
 
+/** A Codex thread whose turns each edited the one line of `file`, served a page at a time; `turns` is what is left of it. */
+function editedThread(file: string, turns: number[], options: { characters?: (turn: number) => number; read?: (turns: number[]) => void } = {}) {
+  const text = (turn: number) => `edited by turn ${turn}\n`;
+  return ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
+    const order = sortDirection === "desc" ? [...turns].reverse() : [...turns];
+    const from = Number(cursor ?? 0);
+    const page = order.slice(from, from + limit);
+    if (itemsView === "full") options.read?.(page);
+    return {
+      data: page.map((n) => ({
+        id: `turn-${n}`, status: "completed",
+        items: itemsView === "full" ? [
+          { type: "fileChange", id: `f${n}`, status: "completed", changes: [{ path: file, kind: { type: "update", move_path: null }, diff: unifiedDiff(text(n - 1), text(n)) }] },
+          { type: "agentMessage", id: `m${n}`, text: "x".repeat(options.characters?.(n) ?? 1) },
+        ] : [],
+      })),
+      nextCursor: from + limit < order.length ? String(from + limit) : null,
+    };
+  };
+}
+
+test("a second Codex rewind that overlaps the first undoes no more than it was asked to", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, "edited by turn 10\n");
+  const turns = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const list = editedThread(file, turns);
+  let reads = 0;
+  const { spawn } = fakeSpawner({
+    ...codexHandlers(() => []),
+    "thread/turns/list": (params: any) => {
+      // The other rewind finishes between this one's two reads: its files are back, and its turns are gone.
+      if (params.itemsView === "full" && (reads += 1) === 1) {
+        turns.splice(8);
+        writeFileSync(file, "edited by turn 8\n");
+      }
+      return list(params);
+    },
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  await assert.rejects(thread.rewind("turn-9", { files: true }), /turn-9 is no longer on this thread/u);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 8\n");
+  await engine.close();
+});
+
+test("Codex rewinds a thread that keeps a turn too large to read, and shrinks its pages to undo large ones", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, "edited by turn 6\n");
+  // Turn 2 alone is over the 32 MB limit. Turns 4 to 6 are over it together.
+  const list = editedThread(file, [1, 2, 3, 4, 5, 6], { characters: (turn) => (turn === 2 ? 33_000_000 : turn > 3 ? 12_000_000 : 1) });
+  const { spawn } = fakeSpawner({ ...codexHandlers(() => []), "thread/turns/list": list });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  const result = await thread.rewind("turn-4", { files: true });
+  assert.equal(result.droppedTurns, 3);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 3\n");
+  await assert.rejects(thread.rewind("turn-2", { files: true }), CodexResponseTooLargeError);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 3\n", "a turn that can't be read leaves the files alone");
+  await engine.close();
+});
+
 test("Codex rewind reads what the dropped turns did, newest first, and nothing before them", async () => {
   const dir = await folder("codex-edits");
   const file = join(dir, "notes.txt");
   const text = (turn: number) => `edited by turn ${turn}\n`;
   const count = 40;
   await writeFile(file, text(count));
-  /** Turn `n` changed the file's one line; `items` only when asked for. */
-  const record = (n: number, itemsView: string) => ({
-    id: `turn-${n}`, status: "completed",
-    items: itemsView === "full" ? [{ type: "fileChange", id: `f${n}`, status: "completed", changes: [{ path: file, kind: { type: "update", move_path: null }, diff: unifiedDiff(text(n - 1), text(n)) }] }] : [],
-  });
   const readInFull: number[] = [];
-  const { spawn } = fakeSpawner({
-    ...codexHandlers(() => []),
-    "thread/turns/list": ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
-      const order = Array.from({ length: count }, (_, at) => (sortDirection === "desc" ? count - at : at + 1));
-      const from = Number(cursor ?? 0);
-      const page = order.slice(from, from + limit);
-      if (itemsView === "full") readInFull.push(...page);
-      return { data: page.map((n) => record(n, itemsView)), nextCursor: from + limit < count ? String(from + limit) : null };
-    },
-  });
+  const list = editedThread(file, Array.from({ length: count }, (_, at) => at + 1), { read: (page) => readInFull.push(...page) });
+  const { spawn } = fakeSpawner({ ...codexHandlers(() => []), "thread/turns/list": list });
   const engine = new CodexEngine({ spawnProcess: spawn });
   const thread = await engine.startThread({ cwd: dir });
   assert.equal((await thread.rewind(`turn-${count - 2}`)).droppedTurns, 3);

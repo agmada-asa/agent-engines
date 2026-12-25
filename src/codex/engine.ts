@@ -874,12 +874,16 @@ async function descendantThreadIds(client: CodexClient, threadId: string): Promi
 /** Turns to ask for in one page of history when Codex's own page is too large to read: each size is tried in turn. */
 const SMALLER_HISTORY_PAGES = [10, 1] as const;
 
+/** Turns in a page of history when no limit is given. */
+const DEFAULT_HISTORY_PAGE = 25;
+
 /**
  * Every turn of a thread with its items, oldest first; with `backTo`, newest first and no further back
  * than that turn. `itemsView: "notLoaded"` gives the turns without their entries, which on a long thread
  * is kilobytes rather than megabytes. Codex sends a page as one message, so a page over the client's
- * limit is asked for again with fewer turns. Rejects with `CodexResponseTooLargeError` when a single
- * turn is over it.
+ * limit is asked for again with fewer turns, and pages grow again once smaller ones have fitted for a
+ * while. Rejects with `CodexResponseTooLargeError` when a single turn is over the limit, and when the
+ * `backTo` turn isn't there, so a caller never takes the whole thread for the turns after it.
  */
 async function threadTurns(
   client: CodexClient,
@@ -888,7 +892,9 @@ async function threadTurns(
 ): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
   let limit = options.limit;
-  const smaller = SMALLER_HISTORY_PAGES.filter((size) => limit === undefined || size < limit);
+  /** Pages that must fit before a bigger one is tried. Each page that doesn't fit doubles it, so few are asked for in vain. */
+  let patience = 1;
+  let fitted = 0;
   let cursor: string | null = null;
   /** Cursors already followed, so a repeated one ends the read rather than looping. */
   const followed = new Set<string>();
@@ -903,10 +909,18 @@ async function threadTurns(
         ...(cursor ? { cursor } : {}),
       });
     } catch (error) {
-      const next = error instanceof CodexResponseTooLargeError ? smaller.shift() : undefined;
-      if (next === undefined) throw error;
-      limit = next;
+      const smaller = error instanceof CodexResponseTooLargeError ? SMALLER_HISTORY_PAGES.find((size) => limit === undefined || size < limit) : undefined;
+      if (smaller === undefined) throw error;
+      limit = smaller;
+      patience *= 2;
+      fitted = 0;
       continue;
+    }
+    fitted += 1;
+    if (limit !== undefined && limit !== options.limit && fitted >= patience) {
+      // Codex can read a thread's whole session file for each page, so a long history shouldn't stay on tiny ones.
+      limit = limit * 2 < (options.limit ?? DEFAULT_HISTORY_PAGE) ? limit * 2 : options.limit;
+      fitted = 0;
     }
     for (const turn of response.data) {
       turns.push({
@@ -921,6 +935,7 @@ async function threadTurns(
     if (!cursor || followed.has(cursor)) break;
     followed.add(cursor);
   }
+  if (options.backTo) throw new AgentEngineError(`Turn ${options.backTo} is no longer on this thread.`);
   return turns;
 }
 

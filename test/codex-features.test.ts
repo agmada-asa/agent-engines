@@ -199,6 +199,21 @@ test("a history over the message limit is read in smaller pages, and other threa
   await engine.close();
 });
 
+test("pages of a history grow again after the large turns", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    // Codex gives 25 turns when no limit is asked for.
+    "thread/turns/list": (params: any) => longHistory([20_000_000, 15_000_000, ...Array.from({ length: 398 }, () => 100)])({ ...params, limit: params.limit ?? 25 }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const history = await engine.readThread("long", { cwd: "/work" });
+  assert.deepEqual(history.turns.map((each) => each.id), Array.from({ length: 400 }, (_, index) => `turn-${index}`));
+  const asked = children[0]!.requests("thread/turns/list").map((params) => params.limit);
+  assert.ok(asked.length < 50, `${asked.length} requests for 400 turns`);
+  assert.equal(asked.at(-1), undefined);
+  await engine.close();
+});
+
 test("a single turn over the message limit fails that read alone", async () => {
   const { spawn, children } = fakeSpawner(handlers({
     "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
