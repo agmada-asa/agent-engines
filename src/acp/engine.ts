@@ -154,6 +154,8 @@ function modeId(modes: Json | undefined, options: readonly Json[], mode: ThreadM
 export class AcpEngine implements Engine {
   readonly provider = "acp" as const;
   private client?: Promise<AcpClient>;
+  /** The newest agent process, whether or not it has finished starting. */
+  private newest?: AcpClient;
   private init?: AcpInit;
   private readonly threads = new Set<AcpThread>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
@@ -393,6 +395,8 @@ export class AcpEngine implements Engine {
   async close(): Promise<void> {
     this.closed = true;
     await closeThreads(this.threads);
+    // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
+    await this.newest?.close();
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;
@@ -439,6 +443,7 @@ export class AcpEngine implements Engine {
       ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       onRequest: (method, params) => this.agentRequest(method, params),
     });
+    this.newest = client;
     client.onNotification((method, params) => {
       if (method !== "session/update") return;
       const sessionId = record(params)?.sessionId;

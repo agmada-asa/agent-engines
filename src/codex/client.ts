@@ -115,6 +115,8 @@ export interface CodexClientOptions {
   maxPendingRequests?: number;
   maxRequestBytes?: number;
   spawnProcess?: SpawnCodexProcess;
+  /** Stops the child when aborted, for giving up on one that hasn't finished starting. */
+  signal?: AbortSignal;
 }
 
 /** Config keys that can be interpolated into one dotted `--config` key. */
@@ -230,6 +232,7 @@ export class CodexClient {
       env: options.env ?? process.env,
     });
     const client = new CodexClient(child, options);
+    options.signal?.addEventListener("abort", () => void client.close(), { once: true });
     try {
       await client.initialize(options.minimumVersion ?? CODEX_PROTOCOL_VERSION, options.clientName ?? "agent-engines");
       return client;

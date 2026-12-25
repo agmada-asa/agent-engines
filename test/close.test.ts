@@ -26,6 +26,21 @@ const engines = {
   },
 };
 
+test("close() stops a runtime that never finishes starting", async () => {
+  const agent = fakeAcpSpawner({ initialize: () => ACP_NO_REPLY });
+  const server = fakeSpawner({ initialize: () => NO_REPLY });
+  for (const [engine, children] of [
+    [new AcpEngine({ command: "fake-agent", cwd: "/tmp", spawnProcess: agent.spawn }), agent.children],
+    [new CodexEngine({ spawnProcess: server.spawn }), server.children],
+  ] as const) {
+    const starting = assert.rejects(engine.startThread({ cwd: "/tmp" }), /closed/u);
+    await new Promise((resolve) => setImmediate(resolve));
+    await engine.close();
+    await starting;
+    assert.equal(children[0]!.exited, true);
+  }
+});
+
 for (const [name, { engine, told, stopped }] of Object.entries(engines)) {
   test(`${name}: close() tells the runtime about every thread at once, then stops it even if it never answers`, async (context) => {
     for (let count = 0; count < 20; count += 1) await engine.startThread({ cwd: "/tmp" });
