@@ -152,9 +152,18 @@ export async function bounded(work: Promise<unknown>, ms: number): Promise<void>
 /** Longest a closing engine waits for its runtime to hear about its threads, before stopping the runtime anyway. */
 const CLOSE_LIMIT_MS = 5_000;
 
-/** Closes an engine's threads together, for as long as an engine may take to close. */
+/** Threads closed at once. The Codex client refuses requests past 64 waiting for an answer. */
+const CLOSE_TOGETHER = 32;
+
+/** Closes an engine's threads, many at a time, for as long as an engine may take to close. */
 export function closeThreads(threads: Iterable<{ close(): Promise<void> }>): Promise<void> {
-  return bounded(Promise.allSettled([...threads].map((thread) => thread.close())), CLOSE_LIMIT_MS);
+  const open = [...threads];
+  const closing = async () => {
+    for (let start = 0; start < open.length; start += CLOSE_TOGETHER) {
+      await Promise.allSettled(open.slice(start, start + CLOSE_TOGETHER).map((thread) => thread.close()));
+    }
+  };
+  return bounded(closing(), CLOSE_LIMIT_MS);
 }
 
 /** Delivers an event to thread listeners, isolating listener failures. */

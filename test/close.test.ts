@@ -41,8 +41,17 @@ test("close() stops a runtime that never finishes starting", async () => {
   }
 });
 
+test("close() tells Codex about more threads than it takes requests at once", async () => {
+  let opened = 0;
+  const { spawn, children } = fakeSpawner({ "thread/start": () => ({ thread: { id: `many-${++opened}` }, model: "gpt-6-luna" }), "thread/unsubscribe": () => ({}) });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  for (let count = 0; count < 100; count += 1) await engine.startThread({ cwd: "/tmp" });
+  await engine.close();
+  assert.equal(children[0]!.requests("thread/unsubscribe").length, 100);
+});
+
 for (const [name, { engine, told, stopped }] of Object.entries(engines)) {
-  test(`${name}: close() tells the runtime about every thread at once, then stops it even if it never answers`, async (context) => {
+  test(`${name}: close() tells the runtime about its threads together, then stops it even if it never answers`, async (context) => {
     for (let count = 0; count < 20; count += 1) await engine.startThread({ cwd: "/tmp" });
     context.mock.timers.enable({ apis: ["setTimeout"] });
     let closed = false;
