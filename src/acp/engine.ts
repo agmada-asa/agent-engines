@@ -1038,6 +1038,10 @@ class AcpThread implements Thread {
     });
     turn.setId(randomUUID());
     this.current = turn;
+    // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+    });
     this.interrupting = false;
     this.normalizer.startTurn(turn.turnId!, prompt);
     this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "turn.started" });
