@@ -2,7 +2,6 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -356,17 +355,16 @@ function editedThread(file: string, turns: number[], options: { characters?: (tu
 test("a second Codex rewind that overlaps the first undoes no more than it was asked to", async () => {
   const dir = await folder("codex-edits");
   const file = join(dir, "notes.txt");
-  await writeFile(file, "edited by turn 10\n");
+  await writeFile(file, "edited by turn 8\n");
   const turns = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
   const list = editedThread(file, turns);
   let reads = 0;
   const { spawn } = fakeSpawner({
     ...codexHandlers(() => []),
     "thread/turns/list": (params: any) => {
-      // The other rewind finishes between this one's two reads: its files are back, and its turns are gone.
+      // The other rewind finishes between this one's two reads: its turns are gone, and its files were already back.
       if (params.itemsView === "full" && (reads += 1) === 1) {
         turns.splice(8);
-        writeFileSync(file, "edited by turn 8\n");
       }
       return list(params);
     },
