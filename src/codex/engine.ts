@@ -566,7 +566,8 @@ export class CodexEngine implements Engine {
           ...(cursor ? { cursor } : {}),
         };
         const response: ThreadListResponse = await client.request<ThreadListResponse>("thread/list", params);
-        threads.push(...response.data.map((thread) => codexThreadSummary(thread, archived)));
+        // The database has a folder's resolved path (`/private/tmp` for `/tmp`), so a list for one folder gives it back as asked.
+        threads.push(...response.data.map((thread) => ({ ...codexThreadSummary(thread, archived), ...(options.cwd ? { cwd: options.cwd } : {}) })));
         cursor = response.nextCursor;
         if (!cursor) break;
       }

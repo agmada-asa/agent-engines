@@ -121,6 +121,8 @@ test("listThreads asks Codex's database, and has the session files read only whe
 
   assert.deepEqual(await ids({ cwd: "/work" }), ["t1"]);
   assert.deepEqual(databaseOnly(), [true]);
+  assert.equal((await engine.listThreads({ cwd: "/link-to-work" }))[0]!.cwd, "/link-to-work", "the folder as it was asked for");
+  databaseOnly();
   // The database can lack archived threads that are on disk.
   assert.deepEqual(await ids({ archived: true }), ["t1", "on-disk"]);
   assert.deepEqual(databaseOnly(), [false]);
