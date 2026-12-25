@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -70,6 +70,82 @@ test("a restore only touches the thread's folder", async () => {
   await restoreTree(join(dir, "app"), tree);
   assert.equal(await readFile(join(dir, "app", "a.txt"), "utf8"), "a\n");
   assert.equal(await readFile(join(dir, "elsewhere.txt"), "utf8"), "someone else's work\n");
+});
+
+test("a snapshot reads only the files that changed, not the whole repository", async () => {
+  const dir = await repository();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+  // Git runs a clean filter on each file it reads into the object store, so this one counts them.
+  const log = join(await folder("log"), "read.log");
+  await writeFile(log, "");
+  git("config", "filter.count.clean", `echo %f >> '${log}'; cat`);
+  await writeFile(join(dir, ".gitattributes"), "*.src filter=count\n");
+  const past = new Date(Date.now() - 60_000);
+  for (let index = 0; index < 40; index += 1) {
+    await writeFile(join(dir, `${index}.src`), `${index}\n`);
+    // Files written in the same moment as the index are always read again; these weren't.
+    await utimes(join(dir, `${index}.src`), past, past);
+  }
+  git("add", ".");
+  git("commit", "-qm", "sources");
+  /** The files git read during `work`; it may read one more than once. */
+  const read = async (work: () => Promise<unknown>) => {
+    await writeFile(log, "");
+    await work();
+    return [...new Set((await readFile(log, "utf8")).split("\n").filter(Boolean))];
+  };
+  assert.deepEqual(await read(() => snapshotTree(dir)), []);
+  await writeFile(join(dir, "7.src"), "seven\n");
+  assert.deepEqual(await read(() => snapshotTree(dir)), ["7.src"]);
+  // Staging it is the user's business: the snapshot is of the folder, whatever the index says.
+  const unstaged = await snapshotTree(dir);
+  git("add", "7.src");
+  assert.equal(await snapshotTree(dir), unstaged);
+});
+
+test("a snapshot has every change in the folder, including the ones git was told to overlook", async () => {
+  const dir = await repository();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const files = ["assumed.txt", "skipped.txt", "[both].txt", "staged.txt", "same-size.txt"];
+  for (const file of files) await writeFile(join(dir, file), "before\n");
+  git("add", ".");
+  git("commit", "-qm", "files");
+  git("update-index", "--assume-unchanged", "assumed.txt");
+  git("update-index", "--skip-worktree", "skipped.txt");
+  git("update-index", "--assume-unchanged", "[both].txt");
+  git("update-index", "--skip-worktree", "[both].txt");
+  await writeFile(join(dir, "staged.txt"), "in the index\n");
+  git("add", "staged.txt");
+  // The same length in the same moment as the commit, so only the content tells them apart.
+  for (const file of files) await writeFile(join(dir, file), "after!\n");
+  await writeFile(join(dir, "new.txt"), "after!\n");
+  git("add", "-N", "new.txt");
+  const index = await readFile(join(dir, ".git", "index"));
+
+  const tree = await snapshotTree(dir);
+  for (const file of [...files, "new.txt"]) assert.equal(git("cat-file", "blob", `${tree}:${file}`), "after!\n", file);
+  assert.deepEqual(await readFile(join(dir, ".git", "index")), index, "the repository's own index is as it was");
+});
+
+test("a snapshot is still taken when the repository's index can't be read, or is in the middle of a merge", async () => {
+  const dir = await repository();
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  const branch = git("symbolic-ref", "--short", "HEAD").trim();
+  git("checkout", "-qb", "theirs");
+  await writeFile(join(dir, "tracked.txt"), "theirs\n");
+  git("commit", "-qam", "theirs");
+  git("checkout", "-q", branch);
+  await writeFile(join(dir, "tracked.txt"), "ours\n");
+  git("commit", "-qam", "ours");
+  assert.throws(() => git("merge", "theirs"));
+  const conflicted = await readFile(join(dir, "tracked.txt"), "utf8");
+  assert.match(conflicted, /<<<<<<</u);
+  assert.equal(git("cat-file", "blob", `${await snapshotTree(dir)}:tracked.txt`), conflicted);
+
+  await writeFile(join(dir, ".git", "index"), "not an index");
+  assert.equal(git("cat-file", "blob", `${await snapshotTree(dir)}:tracked.txt`), conflicted);
+  await rm(join(dir, ".git", "index"));
+  assert.equal(git("cat-file", "blob", `${await snapshotTree(dir)}:tracked.txt`), conflicted);
 });
 
 test("snapshots work in a repository with no commits yet", async () => {
