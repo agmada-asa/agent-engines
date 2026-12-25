@@ -453,6 +453,28 @@ test("a turn that can't start because Codex is signed out fails as auth, and one
   await engine.close();
 });
 
+test("a usage or sign-in check held up by the network fails alone, and running turns carry on", async () => {
+  let offline = false;
+  const hangs = (answer: () => unknown) => () => (offline ? NO_REPLY : answer());
+  const { spawn, children } = fakeSpawner(handlers({
+    "account/read": hangs(() => ({ account: { type: "chatgpt", email: "a@b.c", planType: "plus" }, requiresOpenaiAuth: true })),
+    "account/rateLimits/read": hangs(() => ({ rateLimits: null, rateLimitsByLimitId: null })),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn, requestTimeoutMs: 40 });
+  const thread = await engine.startThread({ cwd: "/tmp" });
+  const turn = thread.run("Take your time");
+  await turn.id;
+  offline = true;
+  await assert.rejects(engine.usage(), /timed out: account\/rateLimits\/read/);
+  await engine.availability();
+  assert.equal(children.length, 1, "the same app-server is still serving");
+  children[0].notify("turn/completed", { threadId: THREAD, turn: { id: "turn-1", status: "completed", items: [{ type: "agentMessage", id: "m", text: "Done" }], error: null } });
+  const result = await turn.result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.text, "Done");
+  await engine.close();
+});
+
 test("interrupt() on a turn that failed to start resolves without asking Codex to interrupt nothing", async () => {
   const { spawn, children } = fakeSpawner({
     "thread/start": () => ({ thread: { id: THREAD }, model: "m" }),

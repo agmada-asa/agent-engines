@@ -454,7 +454,7 @@ export class CodexEngine implements Engine {
         ? { provider: "codex", ready: false, reason: "missing-executable", message: "Codex is not installed. Install it with `npm install -g @openai/codex`." }
         : { provider: "codex", ready: false, reason: "probe-failed", message: `Codex did not start: ${(error as Error)?.message ?? "unknown error"}` };
     }
-    const account = await client.request<GetAccountResponse>("account/read", {}).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, { asksNetwork: true }).catch(() => undefined);
     return { ...accountAvailability(account, this.options.requireSubscription !== false), version: client.serverVersion };
   }
 
@@ -485,10 +485,10 @@ export class CodexEngine implements Engine {
 
   async usage(): Promise<UsageReport> {
     const client = await this.connection();
-    const account = await client.request<GetAccountResponse>("account/read", {}).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, { asksNetwork: true }).catch(() => undefined);
     const plan = account?.account?.type === "chatgpt" ? String(account.account.planType) : undefined;
     if (account?.account && account.account.type !== "chatgpt") return { provider: "codex", checkedAt: new Date(), available: false, windows: [] };
-    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {});
+    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {}, { asksNetwork: true });
     return codexUsage(limits, plan);
   }
 

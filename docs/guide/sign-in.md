@@ -46,3 +46,5 @@ Give each engine its own home to run two accounts side by side, each with its ow
 `engine.usage()` reads the signed-in plan's windows without a model call, using Codex's `account/rateLimits/read` and the data behind Claude's `/usage`.
 
 Each window has a `kind` (`session`, `weekly`, `monthly`), `usedPercent` and `resetsAt`, plus `model` when it limits one model family. An account with no plan limits reports `available: false`.
+
+The answer comes from the provider's servers, so on a network that hangs `usage()` rejects once the request times out (a minute on Codex). Running turns carry on.

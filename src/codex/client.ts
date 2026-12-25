@@ -306,8 +306,12 @@ export class CodexClient {
   /**
    * Sends one request and resolves with its result. Any protocol method can be
    * called; the engine wraps the ones it uses. A JSON-RPC error rejects with `CodexRpcError`.
+   *
+   * A request that times out closes the connection, and with it every thread's turn. `asksNetwork`
+   * is for one the app-server answers by asking OpenAI's servers: a slow network can hold it up while the
+   * app-server is well, so only the request fails.
    */
-  request<T = unknown>(method: string, params: unknown): Promise<T> {
+  request<T = unknown>(method: string, params: unknown, options: { asksNetwork?: boolean } = {}): Promise<T> {
     if (this.closed) return Promise.reject(new RuntimeConnectionError("Codex app-server connection is closed."));
     if (method !== "initialize" && !this.initialized) return Promise.reject(new RuntimeConnectionError("Codex app-server is not initialized."));
     if (this.pending.size >= this.maxPendingRequests) return Promise.reject(new AgentEngineError("Too many pending Codex app-server requests."));
@@ -315,11 +319,10 @@ export class CodexClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
-        // A connection error: the app-server stopped answering, and the connection is closed below.
         const error = new RuntimeConnectionError(`Codex app-server request timed out: ${method} (${this.requestTimeoutMs}ms).`);
         reject(error);
         // A runtime that stops answering is unusable; close it rather than leak requests.
-        this.shutdown(error);
+        if (!options.asksNetwork) this.shutdown(error);
       }, this.requestTimeoutMs);
       this.pending.set(id, { method, resolve: resolve as (result: unknown) => void, reject, timer });
       try {
