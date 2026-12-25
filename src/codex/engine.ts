@@ -1386,7 +1386,16 @@ class CodexThread implements Thread {
       interrupt: () => this.interrupt(turn),
     });
     this.current = turn;
+    this.releaseWhenDone(turn);
     return turn;
+  }
+
+  /** Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all. */
+  private releaseWhenDone(turn: TurnHandle): void {
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+      if (this.tierReportedFor === turn) this.tierReportedFor = undefined;
+    });
   }
 
   /** The connection, resuming the thread first if the child was restarted. */

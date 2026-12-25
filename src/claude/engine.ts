@@ -1190,6 +1190,10 @@ class ClaudeThread implements Thread {
     });
     turn.setId(randomUUID());
     this.current = turn;
+    // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+    });
     this.interruptRequested = false;
     this.turnRunning = false;
     this.pendingStop = undefined;

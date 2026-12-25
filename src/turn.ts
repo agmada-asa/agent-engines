@@ -18,7 +18,10 @@ export class TurnHandle implements Turn {
   readonly result: Promise<TurnResult>;
   private resolveId!: (id: string) => void;
   private resolveResult!: (result: TurnResult) => void;
-  private readonly queue: AgentEvent[] = [];
+  /** Events pushed since the iterator last took a batch, oldest first. */
+  private queue: AgentEvent[] = [];
+  /** The batch being read, newest first: its end can be taken without moving the rest, however far behind the reader is. */
+  private batch: AgentEvent[] = [];
   private waiting?: () => void;
   private finished = false;
   private iterated = false;
@@ -82,7 +85,11 @@ export class TurnHandle implements Turn {
     if (this.iterated) throw new Error("A turn's events can only be iterated once.");
     this.iterated = true;
     for (;;) {
-      const event = this.queue.shift();
+      if (!this.batch.length && this.queue.length) {
+        this.batch = this.queue.reverse();
+        this.queue = [];
+      }
+      const event = this.batch.pop();
       if (event) {
         yield event;
         continue;
