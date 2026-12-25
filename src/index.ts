@@ -30,7 +30,7 @@ export { CODEX_CAPABILITIES, CodexEngine, type CodexEngineOptions, type CodexToo
 export { CLAUDE_CAPABILITIES, CLAUDE_CODE_MIN_VERSION, ClaudeEngine, type ClaudeEngineOptions, type ClaudeSdk } from "./claude/engine.ts";
 export { ACP_AGENTS, AcpEngine, type AcpEngineOptions } from "./acp/engine.ts";
 export { ACP_PROTOCOL_VERSION, AcpRpcError, type AcpChildProcess, type SpawnAcpProcess } from "./acp/client.ts";
-export { CodexRpcError, appServerArgs, type CodexChildProcess, type CodexLaunchOptions, type SpawnCodexProcess } from "./codex/client.ts";
+export { CodexResponseTooLargeError, CodexRpcError, appServerArgs, type CodexChildProcess, type CodexLaunchOptions, type SpawnCodexProcess } from "./codex/client.ts";
 export { renderTranscript } from "./handoff.ts";
 export { CheckpointStore, gitRepository, snapshotTree } from "./checkpoints.ts";
 export { findSharedClaude, runtimeReleaseNotes, runtimeVersion, updateRuntime, type AcpUpdater, type RuntimeTarget } from "./runtime-updates.ts";

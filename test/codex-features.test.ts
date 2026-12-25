@@ -100,6 +100,43 @@ test("listThreads leaves subagents out and maps each thread", async () => {
   await engine.close();
 });
 
+test("listThreads asks Codex's database, and has the session files read only when it may not know", async () => {
+  /** Threads the fake's database knows of, and those only its session files hold. */
+  let database: string[] | undefined = ["t1"];
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/list": (params: any) => {
+      if (params.useStateDbOnly && !database) throw new Error("state DB unavailable for filtered thread listing");
+      return { data: (params.useStateDbOnly ? database! : ["t1", "on-disk"]).map((id) => threadRecord(id)), nextCursor: null };
+    },
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const ids = async (options?: Parameters<typeof engine.listThreads>[0]) => (await engine.listThreads(options)).map((thread) => thread.id);
+  let seen = 0;
+  /** Whether each request since the last call was for the database alone. */
+  const databaseOnly = () => {
+    const requests = children[0]!.requests("thread/list").slice(seen);
+    seen += requests.length;
+    return requests.map((params) => params.useStateDbOnly ?? false);
+  };
+
+  assert.deepEqual(await ids({ cwd: "/work" }), ["t1"]);
+  assert.deepEqual(databaseOnly(), [true]);
+  assert.equal((await engine.listThreads({ cwd: "/link-to-work" }))[0]!.cwd, "/link-to-work", "the folder as it was asked for");
+  databaseOnly();
+  // The database can lack archived threads that are on disk.
+  assert.deepEqual(await ids({ archived: true }), ["t1", "on-disk"]);
+  assert.deepEqual(databaseOnly(), [false]);
+  database = [];
+  assert.deepEqual(await ids({ cwd: "/work" }), ["t1", "on-disk"], "a database with no thread to list is checked against the files");
+  assert.deepEqual(databaseOnly(), [true, false]);
+  assert.deepEqual(await ids({ search: "nothing like it" }), [], "a search that matches nothing is not");
+  assert.deepEqual(databaseOnly(), [true]);
+  database = undefined;
+  assert.deepEqual(await ids({ search: "disk" }), ["t1", "on-disk"], "a database that can't be read is not the end of it");
+  assert.deepEqual(databaseOnly(), [true, false]);
+  await engine.close();
+});
+
 test("readThread and history() give each turn's entries, file changes included", async () => {
   const { spawn } = fakeSpawner(handlers({ "thread/read": () => ({ thread: threadRecord(THREAD), readState: null }) }));
   const engine = new CodexEngine({ spawnProcess: spawn });
@@ -118,6 +155,78 @@ test("readThread and history() give each turn's entries, file changes included",
   });
   const thread = await engine.resumeThread(THREAD, { cwd: "/work" });
   assert.equal((await thread.export()).turns.length, 2);
+  await engine.close();
+});
+
+/**
+ * Answers `thread/turns/list` for "long" with `sizes.length` turns, each with a reply of that many
+ * characters, a page at a time as Codex does: `limit` turns, or every turn when none is given.
+ */
+function longHistory(sizes: number[]) {
+  return (params: any) => {
+    const from = Number(params.cursor ?? 0);
+    const to = Math.min(sizes.length, from + (params.limit ?? sizes.length));
+    return {
+      data: sizes.slice(from, to).map((size, index) => ({
+        id: `turn-${from + index}`, status: "completed", items: [{ type: "agentMessage", id: `a${from + index}`, text: "x".repeat(size) }],
+      })),
+      nextCursor: to < sizes.length ? String(to) : null,
+    };
+  };
+}
+
+test("a history over the message limit is read in smaller pages, and other threads' turns keep running", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    // 36 MB in all. The first ten turns are still over the limit together, so pages go down to one turn.
+    "thread/turns/list": longHistory([20_000_000, 15_000_000, ...Array.from({ length: 58 }, () => 20_000)]),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/work" });
+  const turn = thread.run("Carry on");
+  const turnId = await turn.id;
+
+  const history = await engine.readThread("long", { cwd: "/work" });
+  assert.deepEqual(history.turns.map((each) => each.id), Array.from({ length: 60 }, (_, index) => `turn-${index}`));
+  const asked = children[0]!.requests("thread/turns/list").map((params) => params.limit);
+  assert.deepEqual(asked.slice(0, 4), [undefined, 10, 1, 1]);
+
+  complete(children[0]!, turnId!, "Still here");
+  const result = await turn.result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.text, "Still here");
+  assert.equal(children.length, 1);
+  await engine.close();
+});
+
+test("pages of a history grow again after the large turns", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    // Codex gives 25 turns when no limit is asked for.
+    "thread/turns/list": (params: any) => longHistory([20_000_000, 15_000_000, ...Array.from({ length: 398 }, () => 100)])({ ...params, limit: params.limit ?? 25 }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const history = await engine.readThread("long", { cwd: "/work" });
+  assert.deepEqual(history.turns.map((each) => each.id), Array.from({ length: 400 }, (_, index) => `turn-${index}`));
+  const asked = children[0]!.requests("thread/turns/list").map((params) => params.limit);
+  assert.ok(asked.length < 50, `${asked.length} requests for 400 turns`);
+  assert.equal(asked.at(-1), undefined);
+  await engine.close();
+});
+
+test("a single turn over the message limit fails that read alone", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    "thread/turns/list": longHistory([33_000_000]),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/work" });
+  const turn = thread.run("Carry on");
+  const turnId = await turn.id;
+  await assert.rejects(engine.readThread("long", { cwd: "/work" }), /thread\/turns\/list: the answer was over the 32 MB message limit/);
+  complete(children[0]!, turnId!, "Still here");
+  assert.equal((await turn.result).status, "completed");
+  assert.equal(children.length, 1);
   await engine.close();
 });
 

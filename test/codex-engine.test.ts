@@ -453,6 +453,34 @@ test("a turn that can't start because Codex is signed out fails as auth, and one
   await engine.close();
 });
 
+test("a usage or sign-in check held up by the network fails alone, and running turns carry on", async () => {
+  let offline = false;
+  const hangs = (answer: () => unknown) => () => (offline ? NO_REPLY : answer());
+  const { spawn, children } = fakeSpawner(handlers({
+    "account/read": hangs(() => ({ account: { type: "chatgpt", email: "a@b.c", planType: "plus" }, requiresOpenaiAuth: true })),
+    "account/rateLimits/read": hangs(() => ({ rateLimits: null, rateLimitsByLimitId: null })),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn, requestTimeoutMs: 40 });
+  const thread = await engine.startThread({ cwd: "/tmp" });
+  const turn = thread.run("Take your time");
+  await turn.id;
+  offline = true;
+  await assert.rejects(engine.usage(), /timed out: account\/read/);
+  assert.equal(children[0].requests("account/rateLimits/read").length, 0, "one timeout, not two in a row");
+  await engine.availability();
+  assert.equal(children.length, 1, "the same app-server is still serving");
+  children[0].notify("turn/completed", { threadId: THREAD, turn: { id: "turn-1", status: "completed", items: [{ type: "agentMessage", id: "m", text: "Done" }], error: null } });
+  const result = await turn.result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.text, "Done");
+  // With no turn to protect, an app-server that doesn't answer is replaced, in case it is the one stuck.
+  await assert.rejects(engine.usage(), /timed out: account\/read/);
+  offline = false;
+  assert.equal((await engine.availability()).ready, true);
+  assert.equal(children.length, 2);
+  await engine.close();
+});
+
 test("interrupt() on a turn that failed to start resolves without asking Codex to interrupt nothing", async () => {
   const { spawn, children } = fakeSpawner({
     "thread/start": () => ({ thread: { id: THREAD }, model: "m" }),
@@ -584,7 +612,24 @@ test("lastTurn reads the latest turn's status and reply from Codex", async () =>
   const engine = new CodexEngine({ spawnProcess: spawn });
   const thread = await engine.resumeThread(THREAD, { cwd: "/tmp" });
   assert.deepEqual(await thread.lastTurn(), { turnId: "turn-7", status: "interrupted", text: "Partial" });
-  assert.deepEqual(children[0].requests("thread/turns/list")[0], { threadId: THREAD, sortDirection: "desc", limit: 1, itemsView: "full" });
+  // A summary leaves out what a turn that stopped early said last, so all of it is read.
+  const asked = { threadId: THREAD, sortDirection: "desc", limit: 1 };
+  assert.deepEqual(children[0].requests("thread/turns/list"), [{ ...asked, itemsView: "summary" }, { ...asked, itemsView: "full" }]);
+  await engine.close();
+});
+
+test("lastTurn reads a finished turn's reply without its tool output", async () => {
+  const answer = { type: "agentMessage", id: "m2", text: "All done." };
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/turns/list": (params: any) => ({
+      data: [{ id: "turn-8", status: "completed", error: null, items: params.itemsView === "summary" ? [answer] : [{ type: "commandExecution", id: "c1" }, answer] }],
+      nextCursor: null, backwardsCursor: null,
+    }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.resumeThread(THREAD, { cwd: "/tmp" });
+  assert.deepEqual(await thread.lastTurn(), { turnId: "turn-8", status: "completed", text: "All done." });
+  assert.deepEqual(children[0].requests("thread/turns/list").map((params: any) => params.itemsView), ["summary"]);
   await engine.close();
 });
 

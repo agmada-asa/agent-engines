@@ -16,6 +16,7 @@ import {
   AgentEngineError,
   ConversationRevertError,
   RuntimeAuthError,
+  RuntimeConnectionError,
   RuntimeCompatibilityError,
   RuntimeModelSubstitutionError,
   SteerRejectedError,
@@ -75,6 +76,7 @@ import type {
 } from "../types.ts";
 import {
   CodexClient,
+  CodexResponseTooLargeError,
   CodexRpcError,
   type CodexLaunchOptions,
   type CodexNotification,
@@ -427,6 +429,13 @@ async function agentRoles(agents: NonNullable<ThreadOptions["agents"]>): Promise
   return roles;
 }
 
+/** The rewinds waiting on one thread. */
+interface RewindQueue {
+  last: Promise<unknown>;
+  /** Turns whose files one of them began to put back. Any still on the thread were kept when it failed. */
+  undone: Set<string>;
+}
+
 /** Codex through `codex app-server`. */
 export class CodexEngine implements Engine {
   readonly provider = "codex" as const;
@@ -434,12 +443,20 @@ export class CodexEngine implements Engine {
   /** Stops the newest app-server, whether or not it has finished starting. */
   private stopping?: AbortController;
   private readonly threads = new Set<CodexThread>();
+  /** Each thread's rewinds, until the last one asked for ends. */
+  private readonly rewinds = new Map<string, RewindQueue>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly logins = new Map<string, (outcome: { success: boolean; error?: string }) => void>();
   private verified?: Promise<void>;
   private closed = false;
 
   constructor(readonly options: CodexEngineOptions = {}) {}
+
+  /**
+   * For a request OpenAI's servers have to answer. When one times out, the connection stays open for the
+   * turns running on it; with none running it's closed, so an app-server that is stuck gets replaced.
+   */
+  private readonly whileTurnsRun = { keepOpen: () => [...this.threads].some((thread) => thread.activeTurn !== undefined) };
 
   async availability(): Promise<Availability> {
     let client: CodexClient;
@@ -455,7 +472,7 @@ export class CodexEngine implements Engine {
         ? { provider: "codex", ready: false, reason: "missing-executable", message: "Codex is not installed. Install it with `npm install -g @openai/codex`." }
         : { provider: "codex", ready: false, reason: "probe-failed", message: `Codex did not start: ${(error as Error)?.message ?? "unknown error"}` };
     }
-    const account = await client.request<GetAccountResponse>("account/read", {}).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, this.whileTurnsRun).catch(() => undefined);
     return { ...accountAvailability(account, this.options.requireSubscription !== false), version: client.serverVersion };
   }
 
@@ -486,10 +503,14 @@ export class CodexEngine implements Engine {
 
   async usage(): Promise<UsageReport> {
     const client = await this.connection();
-    const account = await client.request<GetAccountResponse>("account/read", {}).catch(() => undefined);
+    const account = await client.request<GetAccountResponse>("account/read", {}, this.whileTurnsRun).catch((error: unknown) => {
+      // One timeout is enough to wait for; the limits come over the same network.
+      if (error instanceof RuntimeConnectionError) throw error;
+      return undefined;
+    });
     const plan = account?.account?.type === "chatgpt" ? String(account.account.planType) : undefined;
     if (account?.account && account.account.type !== "chatgpt") return { provider: "codex", checkedAt: new Date(), available: false, windows: [] };
-    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {});
+    const limits = await client.request<GetAccountRateLimitsResponse>("account/rateLimits/read", {}, this.whileTurnsRun);
     return codexUsage(limits, plan);
   }
 
@@ -539,25 +560,41 @@ export class CodexEngine implements Engine {
   async listThreads(options: ListThreadsOptions = {}): Promise<ThreadSummary[]> {
     const client = await this.connection();
     const limit = options.limit ?? 50;
-    const threads: ThreadSummary[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < 20 && threads.length < limit; page += 1) {
-      const params: ThreadListParams = {
-        limit: Math.min(100, limit - threads.length),
-        sortKey: "updated_at",
-        archived: options.archived ?? false,
-        // Subagents are listed under their parent, not as threads of their own.
-        sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown"],
-        ...(options.cwd ? { cwd: options.cwd } : {}),
-        ...(options.search ? { searchTerm: options.search } : {}),
-        ...(cursor ? { cursor } : {}),
-      };
-      const response: ThreadListResponse = await client.request<ThreadListResponse>("thread/list", params);
-      threads.push(...response.data.map((thread) => codexThreadSummary(thread, options.archived ?? false)));
-      cursor = response.nextCursor;
-      if (!cursor) break;
-    }
-    return threads.slice(0, limit);
+    const archived = options.archived ?? false;
+    const list = async (useStateDbOnly: boolean): Promise<ThreadSummary[]> => {
+      const threads: ThreadSummary[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < 20 && threads.length < limit; page += 1) {
+        const params: ThreadListParams = {
+          limit: Math.min(100, limit - threads.length),
+          sortKey: "updated_at",
+          archived,
+          // Subagents are listed under their parent, not as threads of their own.
+          sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown"],
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.search ? { searchTerm: options.search } : {}),
+          ...(useStateDbOnly ? { useStateDbOnly } : {}),
+          ...(cursor ? { cursor } : {}),
+        };
+        const response: ThreadListResponse = await client.request<ThreadListResponse>("thread/list", params);
+        // The database has a folder's resolved path (`/private/tmp` for `/tmp`), so a list for one folder gives it back as asked.
+        threads.push(...response.data.map((thread) => ({ ...codexThreadSummary(thread, archived), ...(options.cwd ? { cwd: options.cwd } : {}) })));
+        cursor = response.nextCursor;
+        if (!cursor) break;
+      }
+      return threads.slice(0, limit);
+    };
+    // By default Codex reads its session files on every call, which takes seconds on a large store. Its
+    // database answers at once, and Codex's own client uses it the same way: the files are read for
+    // archived threads, which the database can miss, when it can't be read, and when it knows of no
+    // thread. A search that matches nothing stays with the database: people type searches a letter at
+    // a time, and reading the files would add seconds to each one with no match.
+    if (archived) return list(false);
+    const known = await list(true).catch((error: unknown) => {
+      if (error instanceof CodexRpcError) return undefined;
+      throw error;
+    });
+    return known && (known.length || options.search) ? known : list(false);
   }
 
   async readThread(threadId: string, _options: { cwd: string }): Promise<ThreadHistory> {
@@ -690,6 +727,29 @@ export class CodexEngine implements Engine {
     this.client = undefined;
     for (const resolve of this.logins.values()) resolve({ success: false, error: "The engine closed." });
     this.logins.clear();
+  }
+
+  /**
+   * @internal Runs a thread's rewinds one after another, whichever handle on it asked. Two at once would
+   * each undo the edits of turns they both drop, and the second undo can hit the same text elsewhere.
+   * They share `undone`: each adds the turns it is about to undo, and looks there for ones already done.
+   */
+  rewindInTurn<T>(threadId: string, rewind: (undone: Set<string>) => Promise<T>): Promise<T> {
+    const queue: RewindQueue = this.rewinds.get(threadId) ?? { last: Promise.resolve(), undone: new Set() };
+    const next = () => rewind(queue.undone);
+    const mine = queue.last.then(next, next);
+    queue.last = mine;
+    this.rewinds.set(threadId, queue);
+    const ended = () => {
+      if (queue.last === mine) this.rewinds.delete(threadId);
+    };
+    mine.then(ended, ended);
+    return mine;
+  }
+
+  /** @internal Whether a turn is running on a thread, whichever handle on it started the turn. */
+  turnRunning(threadId: string): boolean {
+    return [...this.threads].some((thread) => thread.id === threadId && thread.activeTurn !== undefined);
   }
 
   /** @internal Forgets a closed thread. */
@@ -849,14 +909,62 @@ async function descendantThreadIds(client: CodexClient, threadId: string): Promi
   return [...ids];
 }
 
-/** Every turn of a thread with its items, oldest first. */
-async function threadTurns(client: CodexClient, threadId: string): Promise<HistoryTurn[]> {
+/** Turns to ask for in one page of history when Codex's own page is too large to read: each size is tried in turn. */
+const SMALLER_HISTORY_PAGES = [10, 1] as const;
+
+/** Turns in a page of history when no limit is given. */
+const DEFAULT_HISTORY_PAGE = 25;
+
+/**
+ * Every turn of a thread with its items, oldest first; with `newest`, newest first and back to that turn,
+ * which should be `count` turns from the end. `itemsView: "notLoaded"` gives the turns without their entries, which on a long thread
+ * is kilobytes rather than megabytes. Codex sends a page as one message, so a page over the client's
+ * limit is asked for again with fewer turns, and pages grow again once smaller ones have fitted for a
+ * while. Rejects with `CodexResponseTooLargeError` when a single turn is over the limit, and when the
+ * `backTo` turn isn't there, so a caller never takes the whole thread for the turns after it.
+ */
+async function threadTurns(
+  client: CodexClient,
+  threadId: string,
+  options: { itemsView?: "full" | "notLoaded"; newest?: { backTo: string; count: number } } = {},
+): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
+  const { newest } = options;
+  /** Turns in the largest page to ask for; undefined leaves it to Codex. */
+  const most = newest ? SMALLER_HISTORY_PAGES[0] : undefined;
+  let limit: number | undefined = most;
+  /** Pages that must fit before a bigger one is tried. Each page that doesn't fit doubles it, so few are asked for in vain. */
+  let patience = 1;
+  let fitted = 0;
   let cursor: string | null = null;
-  for (let page = 0; page < 50; page += 1) {
-    const response: ThreadTurnsListResponse = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
-      threadId, sortDirection: "asc", itemsView: "full", ...(cursor ? { cursor } : {}),
-    });
+  /** Cursors already followed, so a repeated one ends the read rather than looping. */
+  const followed = new Set<string>();
+  for (;;) {
+    // No turn past the one looked for is asked for, unless turns have gone since they were counted.
+    const asked = newest && limit ? Math.min(limit, Math.max(1, newest.count - turns.length)) : limit;
+    let response: ThreadTurnsListResponse;
+    try {
+      response = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
+        threadId,
+        sortDirection: newest ? "desc" : "asc",
+        itemsView: options.itemsView ?? "full",
+        ...(asked ? { limit: asked } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+    } catch (error) {
+      const smaller = error instanceof CodexResponseTooLargeError ? SMALLER_HISTORY_PAGES.find((size) => asked === undefined || size < asked) : undefined;
+      if (smaller === undefined) throw error;
+      limit = smaller;
+      patience *= 2;
+      fitted = 0;
+      continue;
+    }
+    fitted += 1;
+    if (limit !== undefined && limit !== most && fitted >= patience) {
+      // Codex can read a thread's whole session file for each page, so a long history shouldn't stay on tiny ones.
+      limit = limit * 2 < (most ?? DEFAULT_HISTORY_PAGE) ? limit * 2 : most;
+      fitted = 0;
+    }
     for (const turn of response.data) {
       turns.push({
         id: turn.id,
@@ -864,10 +972,13 @@ async function threadTurns(client: CodexClient, threadId: string): Promise<Histo
         entries: turn.items.flatMap((item) => transcriptEntries(item as Record<string, any>)),
         ...(typeof turn.startedAt === "number" ? { startedAt: new Date(turn.startedAt * 1000) } : {}),
       });
+      if (newest?.backTo === turn.id) return turns;
     }
     cursor = response.nextCursor;
-    if (!cursor) break;
+    if (!cursor || followed.has(cursor)) break;
+    followed.add(cursor);
   }
+  if (newest) throw new AgentEngineError(`Turn ${newest.backTo} is no longer on this thread.`);
   return turns;
 }
 
@@ -1150,8 +1261,12 @@ class CodexThread implements Thread {
   async lastTurn(): Promise<LastTurn | undefined> {
     if (this.current && !this.current.done) return { ...(this.current.turnId ? { turnId: this.current.turnId } : {}), status: "running", text: "" };
     const client = await this.ready();
-    const response = await client.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView: "full" });
-    const turn = response.data[0];
+    const newest = async (itemsView: "summary" | "full") =>
+      (await client.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView })).data[0];
+    let turn = await newest("summary");
+    // A summary is the first prompt and the final answer, without the megabytes of tool output between
+    // them. A turn that stopped early has no final answer, so the last thing it said needs every item.
+    if (turn && !(turn.status === "completed" && turn.items.some((item) => item.type === "agentMessage"))) turn = await newest("full");
     if (!turn) return undefined;
     const message = [...turn.items].reverse().find((item) => item.type === "agentMessage") as { text?: string } | undefined;
     return { turnId: turn.id, status: turn.status === "inProgress" ? "running" : turn.status, text: message?.text ?? "" };
@@ -1172,20 +1287,40 @@ class CodexThread implements Thread {
    * undoing the edits Codex recorded in the dropped turns, newest first.
    */
   async rewind(beforeTurnId: string, options: { files?: boolean } = {}): Promise<RewindResult> {
-    if (this.activeTurn) throw new AgentEngineError("A turn is running; rewind after it ends.");
+    this.refuseWhileRunning();
+    return this.engine.rewindInTurn(this.id, (undone) => this.rewindNow(beforeTurnId, options, undone));
+  }
+
+  private refuseWhileRunning(): void {
+    if (this.activeTurn || this.engine.turnRunning(this.id)) throw new AgentEngineError("A turn is running; rewind after it ends.");
+  }
+
+  private async rewindNow(beforeTurnId: string, options: { files?: boolean }, undone: Set<string>): Promise<RewindResult> {
     const client = await this.ready();
-    const turns = await threadTurns(client, this.id);
+    // Only the turns' IDs are needed here, not everything they did.
+    const turns = await threadTurns(client, this.id, { itemsView: "notLoaded" });
     const index = turns.findIndex((turn) => turn.id === beforeTurnId);
     if (index < 0) throw new AgentEngineError(`No turn ${beforeTurnId} on this thread.`);
     const dropped = turns.slice(index);
+    // Added before the first file is touched, so a rewind that stops partway counts too.
+    const undoing = () => dropped.forEach((turn) => undone.add(turn.id));
     let files: RewindResult["files"];
     if (options.files) {
       const store = await this.checkpointStore();
       const tree = store?.get(beforeTurnId);
       if (tree) {
+        this.refuseWhileRunning();
+        undoing();
         files = { ...(await restoreTree(this.options.cwd, tree)), method: "checkpoint" };
       } else {
-        const changes = [...dropped].reverse().flatMap((turn) =>
+        // Undoing the same edits again could take the same text away from a turn that's kept.
+        if (dropped.some((turn) => undone.has(turn.id))) {
+          throw new AgentEngineError("A rewind before this one began to undo the same edits, but its turns are still on the thread, so this one changed nothing.");
+        }
+        const newestFirst = await threadTurns(client, this.id, { newest: { backTo: beforeTurnId, count: dropped.length } });
+        this.refuseWhileRunning();
+        undoing();
+        const changes = newestFirst.flatMap((turn) =>
           [...turn.entries].reverse().flatMap((entry) => (entry.kind === "files" ? [...entry.changes].reverse() : [])));
         const reversed = await reverseChanges(changes);
         files = { paths: reversed.paths, method: "edits", ...(reversed.skipped.length ? { skipped: reversed.skipped } : {}) };
@@ -1193,6 +1328,8 @@ class CodexThread implements Thread {
     }
     // Files go first: they matter most. When the conversation then fails to rewind, the error says the files were put back.
     try {
+      // A turn started while this waited or read would be dropped with the rest.
+      this.refuseWhileRunning();
       await client.request("thread/revert", { threadId: this.id, beforeTurnId });
     } catch (error) {
       if (files) throw new ConversationRevertError(files, error);

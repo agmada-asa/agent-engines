@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { CheckpointStore, gitRepository, restoreTree, reverseChanges, reverseDiff, snapshotTree } from "../src/checkpoints.ts";
+import { CodexResponseTooLargeError } from "../src/codex/client.ts";
 import { CodexEngine } from "../src/codex/engine.ts";
 import { ConversationRevertError } from "../src/errors.ts";
 import { unifiedDiff, wholeFileDiff } from "../src/diff.ts";
@@ -480,5 +481,178 @@ test("Codex rewind with files undoes recorded edits when there is no snapshot", 
   assert.deepEqual(result.files, { paths: [join(dir, "new.txt"), file].sort(), method: "edits" });
   assert.equal(await readFile(file, "utf8"), "a\nb\nc\n");
   assert.equal(await exists(join(dir, "new.txt")), false);
+  await engine.close();
+});
+
+/** A Codex thread whose turns each edited the one line of `file`, served a page at a time; `turns` is what is left of it. */
+function editedThread(file: string, turns: number[], options: { characters?: (turn: number) => number; read?: (turns: number[]) => void } = {}) {
+  const text = (turn: number) => `edited by turn ${turn}\n`;
+  return ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
+    const order = sortDirection === "desc" ? [...turns].reverse() : [...turns];
+    const from = Number(cursor ?? 0);
+    const page = order.slice(from, from + limit);
+    if (itemsView === "full") options.read?.(page);
+    return {
+      data: page.map((n) => ({
+        id: `turn-${n}`, status: "completed",
+        items: itemsView === "full" ? [
+          { type: "fileChange", id: `f${n}`, status: "completed", changes: [{ path: file, kind: { type: "update", move_path: null }, diff: unifiedDiff(text(n - 1), text(n)) }] },
+          { type: "agentMessage", id: `m${n}`, text: "x".repeat(options.characters?.(n) ?? 1) },
+        ] : [],
+      })),
+      nextCursor: from + limit < order.length ? String(from + limit) : null,
+    };
+  };
+}
+
+test("a second Codex rewind that overlaps the first undoes no more than it was asked to", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, "edited by turn 8\n");
+  const turns = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const list = editedThread(file, turns);
+  let reads = 0;
+  const { spawn } = fakeSpawner({
+    ...codexHandlers(() => []),
+    "thread/turns/list": (params: any) => {
+      // The other rewind finishes between this one's two reads: its turns are gone, and its files were already back.
+      if (params.itemsView === "full" && (reads += 1) === 1) {
+        turns.splice(8);
+      }
+      return list(params);
+    },
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  await assert.rejects(thread.rewind("turn-9", { files: true }), /turn-9 is no longer on this thread/u);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 8\n");
+  await engine.close();
+});
+
+const lines = (count: number) => "same line\n".repeat(count);
+
+/** A Codex thread of 30 turns that each append the same line to `file`, so undoing one twice takes a kept turn's line away. */
+function sameLineThread(file: string) {
+  const turns = Array.from({ length: 30 }, (_, at) => at + 1);
+  return {
+    ...codexHandlers(() => []),
+    "thread/resume": () => ({ thread: { id: "t1" }, model: "gpt-6-luna" }),
+    "thread/turns/list": ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
+      const from = Number(cursor ?? 0);
+      const page = (sortDirection === "desc" ? [...turns].reverse() : turns).slice(from, from + limit);
+      const edit = (n: number) => ({ type: "fileChange", id: `f${n}`, status: "completed", changes: [{ path: file, kind: { type: "update", move_path: null }, diff: unifiedDiff(lines(n), lines(n + 1)) }] });
+      return { data: page.map((n) => ({ id: `turn-${n}`, status: "completed", items: itemsView === "full" ? [edit(n)] : [] })), nextCursor: from + limit < turns.length ? String(from + limit) : null };
+    },
+    "thread/revert": ({ beforeTurnId }: any) => {
+      turns.splice(turns.indexOf(Number(beforeTurnId.slice(5))));
+      return {};
+    },
+  };
+}
+
+test("a Codex rewind asked for before a turn started doesn't drop that turn", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const reverts: unknown[] = [];
+  const { spawn } = fakeSpawner({
+    ...sameLineThread(file),
+    "thread/revert": (params: unknown) => (reverts.push(params), {}),
+    "turn/start": () => ({ turn: { id: "turn-31", items: [], status: "inProgress" } }),
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const [thread, other] = [await engine.resumeThread("t1", { cwd: dir }), await engine.resumeThread("t1", { cwd: dir })];
+  // The prompt goes through the second handle, which the rewinds have to ask about too.
+  const rewinds = Promise.allSettled([thread.rewind("turn-28", { files: true }), thread.rewind("turn-20"), other.rewind("turn-25")]);
+  const turn = other.run("a new prompt");
+  for (const rewind of await rewinds) assert.match(String((rewind as PromiseRejectedResult).reason), /A turn is running/u);
+  await assert.rejects(thread.rewind("turn-28"), /A turn is running/u);
+  assert.deepEqual(reverts, []);
+  assert.equal(await readFile(file, "utf8"), lines(31));
+  assert.equal(await turn.id, "turn-31");
+  await engine.close();
+});
+
+test("when Codex keeps the turns of a rewind that put files back, the ones waiting don't undo those edits again", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const handlers = sameLineThread(file);
+  let refused = false;
+  const { spawn } = fakeSpawner({
+    ...handlers,
+    "thread/revert": (params: any) => {
+      if (refused) return handlers["thread/revert"](params);
+      refused = true;
+      throw new Error("revert refused");
+    },
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.resumeThread("t1", { cwd: dir });
+  const [first, second, chat, third, dropped, last] = await Promise.allSettled([
+    thread.rewind("turn-28", { files: true }), thread.rewind("turn-10", { files: true }),
+    thread.rewind("turn-29"), thread.rewind("turn-5", { files: true }),
+    thread.rewind("turn-28"), thread.rewind("turn-20", { files: true }),
+  ]);
+  assert.ok((first as PromiseRejectedResult).reason instanceof ConversationRevertError);
+  for (const waiting of [second, third]) assert.match(String((waiting as PromiseRejectedResult).reason), /its turns are still on the thread, so this one changed nothing/u);
+  assert.deepEqual([chat.status, dropped.status], ["fulfilled", "fulfilled"], "rewinds of the conversation alone still go ahead");
+  assert.equal(last.status, "fulfilled", "once the undone turns are gone, files can be put back again");
+  assert.equal(await readFile(file, "utf8"), lines(20), "every dropped turn is undone, and once");
+  await engine.close();
+});
+
+test("Codex rewinds asked for together on one thread undo each dropped turn once, through either handle", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, lines(31));
+  const { spawn } = fakeSpawner(sameLineThread(file));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const [one, other] = [await engine.resumeThread("t1", { cwd: dir }), await engine.resumeThread("t1", { cwd: dir })];
+  const [late, early, gone] = await Promise.allSettled([one.rewind("turn-28", { files: true }), other.rewind("turn-10", { files: true }), one.rewind("turn-20", { files: true })]);
+  assert.deepEqual([late.status, early.status], ["fulfilled", "fulfilled"]);
+  assert.match(String((gone as PromiseRejectedResult).reason), /No turn turn-20/u, "the rewind before it had dropped that turn");
+  assert.equal(await readFile(file, "utf8"), lines(10));
+  await engine.close();
+});
+
+test("Codex rewinds a thread that keeps a turn too large to read, and shrinks its pages to undo large ones", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  await writeFile(file, "edited by turn 6\n");
+  // Turn 2 alone is over the 32 MB limit. Turns 4 to 6 are over it together.
+  const list = editedThread(file, [1, 2, 3, 4, 5, 6], { characters: (turn) => (turn === 2 ? 33_000_000 : turn > 3 ? 12_000_000 : 1) });
+  const { spawn } = fakeSpawner({ ...codexHandlers(() => []), "thread/turns/list": list });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  const result = await thread.rewind("turn-4", { files: true });
+  assert.equal(result.droppedTurns, 3);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 3\n");
+  await assert.rejects(thread.rewind("turn-2", { files: true }), CodexResponseTooLargeError);
+  assert.equal(await readFile(file, "utf8"), "edited by turn 3\n", "a turn that can't be read leaves the files alone");
+  await engine.close();
+});
+
+test("Codex rewind reads what the dropped turns did, newest first, and nothing before them", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  const text = (turn: number) => `edited by turn ${turn}\n`;
+  const count = 40;
+  await writeFile(file, text(count));
+  const readInFull: number[] = [];
+  const list = editedThread(file, Array.from({ length: count }, (_, at) => at + 1), { read: (page) => readInFull.push(...page) });
+  const { spawn } = fakeSpawner({ ...codexHandlers(() => []), "thread/turns/list": list });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  assert.equal((await thread.rewind(`turn-${count - 2}`)).droppedTurns, 3);
+  assert.deepEqual(readInFull, [], "a rewind of the conversation alone needs only the turns' IDs");
+  const result = await thread.rewind(`turn-${count - 2}`, { files: true });
+  assert.deepEqual(result, { droppedTurns: 3, files: { paths: [file], method: "edits" } });
+  assert.deepEqual(readInFull, [40, 39, 38]);
+  assert.equal(await readFile(file, "utf8"), text(count - 3));
+  // More turns than one page holds: the edits undo only if every page is read, in order.
+  await writeFile(file, text(count));
+  await thread.rewind("turn-16", { files: true });
+  assert.equal(await readFile(file, "utf8"), text(15));
   await engine.close();
 });
