@@ -329,3 +329,40 @@ test("Codex rewind with files undoes recorded edits when there is no snapshot", 
   assert.equal(await exists(join(dir, "new.txt")), false);
   await engine.close();
 });
+
+test("Codex rewind reads what the dropped turns did, newest first, and nothing before them", async () => {
+  const dir = await folder("codex-edits");
+  const file = join(dir, "notes.txt");
+  const text = (turn: number) => `edited by turn ${turn}\n`;
+  const count = 40;
+  await writeFile(file, text(count));
+  /** Turn `n` changed the file's one line; `items` only when asked for. */
+  const record = (n: number, itemsView: string) => ({
+    id: `turn-${n}`, status: "completed",
+    items: itemsView === "full" ? [{ type: "fileChange", id: `f${n}`, status: "completed", changes: [{ path: file, kind: { type: "update", move_path: null }, diff: unifiedDiff(text(n - 1), text(n)) }] }] : [],
+  });
+  const readInFull: number[] = [];
+  const { spawn } = fakeSpawner({
+    ...codexHandlers(() => []),
+    "thread/turns/list": ({ sortDirection, itemsView, limit = 25, cursor }: any) => {
+      const order = Array.from({ length: count }, (_, at) => (sortDirection === "desc" ? count - at : at + 1));
+      const from = Number(cursor ?? 0);
+      const page = order.slice(from, from + limit);
+      if (itemsView === "full") readInFull.push(...page);
+      return { data: page.map((n) => record(n, itemsView)), nextCursor: from + limit < count ? String(from + limit) : null };
+    },
+  });
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: dir });
+  assert.equal((await thread.rewind(`turn-${count - 2}`)).droppedTurns, 3);
+  assert.deepEqual(readInFull, [], "a rewind of the conversation alone needs only the turns' IDs");
+  const result = await thread.rewind(`turn-${count - 2}`, { files: true });
+  assert.deepEqual(result, { droppedTurns: 3, files: { paths: [file], method: "edits" } });
+  assert.deepEqual(readInFull, [40, 39, 38]);
+  assert.equal(await readFile(file, "utf8"), text(count - 3));
+  // More turns than one page holds: the edits undo only if every page is read, in order.
+  await writeFile(file, text(count));
+  await thread.rewind("turn-16", { files: true });
+  assert.equal(await readFile(file, "utf8"), text(15));
+  await engine.close();
+});

@@ -848,14 +848,20 @@ async function descendantThreadIds(client: CodexClient, threadId: string): Promi
 const SMALLER_HISTORY_PAGES = [10, 1] as const;
 
 /**
- * Every turn of a thread with its items, oldest first. Codex sends a page as one message, so a page
- * over the client's limit is asked for again with fewer turns. Rejects with `CodexResponseTooLargeError`
- * when a single turn is over it.
+ * Every turn of a thread with its items, oldest first; with `backTo`, newest first and no further back
+ * than that turn. `itemsView: "notLoaded"` gives the turns without their entries, which on a long thread
+ * is kilobytes rather than megabytes. Codex sends a page as one message, so a page over the client's
+ * limit is asked for again with fewer turns. Rejects with `CodexResponseTooLargeError` when a single
+ * turn is over it.
  */
-async function threadTurns(client: CodexClient, threadId: string): Promise<HistoryTurn[]> {
+async function threadTurns(
+  client: CodexClient,
+  threadId: string,
+  options: { itemsView?: "full" | "notLoaded"; backTo?: string; limit?: number } = {},
+): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
-  const smaller = [...SMALLER_HISTORY_PAGES];
-  let limit: number | undefined;
+  let limit = options.limit;
+  const smaller = SMALLER_HISTORY_PAGES.filter((size) => limit === undefined || size < limit);
   let cursor: string | null = null;
   /** Cursors already followed, so a repeated one ends the read rather than looping. */
   const followed = new Set<string>();
@@ -863,7 +869,11 @@ async function threadTurns(client: CodexClient, threadId: string): Promise<Histo
     let response: ThreadTurnsListResponse;
     try {
       response = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
-        threadId, sortDirection: "asc", itemsView: "full", ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}),
+        threadId,
+        sortDirection: options.backTo ? "desc" : "asc",
+        itemsView: options.itemsView ?? "full",
+        ...(limit ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
       });
     } catch (error) {
       const next = error instanceof CodexResponseTooLargeError ? smaller.shift() : undefined;
@@ -878,6 +888,7 @@ async function threadTurns(client: CodexClient, threadId: string): Promise<Histo
         entries: turn.items.flatMap((item) => transcriptEntries(item as Record<string, any>)),
         ...(typeof turn.startedAt === "number" ? { startedAt: new Date(turn.startedAt * 1000) } : {}),
       });
+      if (options.backTo === turn.id) return turns;
     }
     cursor = response.nextCursor;
     if (!cursor || followed.has(cursor)) break;
@@ -1165,8 +1176,12 @@ class CodexThread implements Thread {
   async lastTurn(): Promise<LastTurn | undefined> {
     if (this.current && !this.current.done) return { ...(this.current.turnId ? { turnId: this.current.turnId } : {}), status: "running", text: "" };
     const client = await this.ready();
-    const response = await client.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView: "full" });
-    const turn = response.data[0];
+    const newest = async (itemsView: "summary" | "full") =>
+      (await client.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView })).data[0];
+    let turn = await newest("summary");
+    // A summary is the first prompt and the final answer, without the megabytes of tool output between
+    // them. A turn that stopped early has no final answer, so the last thing it said needs every item.
+    if (turn && !(turn.status === "completed" && turn.items.some((item) => item.type === "agentMessage"))) turn = await newest("full");
     if (!turn) return undefined;
     const message = [...turn.items].reverse().find((item) => item.type === "agentMessage") as { text?: string } | undefined;
     return { turnId: turn.id, status: turn.status === "inProgress" ? "running" : turn.status, text: message?.text ?? "" };
@@ -1189,7 +1204,8 @@ class CodexThread implements Thread {
   async rewind(beforeTurnId: string, options: { files?: boolean } = {}): Promise<RewindResult> {
     if (this.activeTurn) throw new AgentEngineError("A turn is running; rewind after it ends.");
     const client = await this.ready();
-    const turns = await threadTurns(client, this.id);
+    // Only the turns' IDs are needed here, not everything they did.
+    const turns = await threadTurns(client, this.id, { itemsView: "notLoaded" });
     const index = turns.findIndex((turn) => turn.id === beforeTurnId);
     if (index < 0) throw new AgentEngineError(`No turn ${beforeTurnId} on this thread.`);
     const dropped = turns.slice(index);
@@ -1200,7 +1216,8 @@ class CodexThread implements Thread {
       if (tree) {
         files = { ...(await restoreTree(this.options.cwd, tree)), method: "checkpoint" };
       } else {
-        const changes = [...dropped].reverse().flatMap((turn) =>
+        const newestFirst = await threadTurns(client, this.id, { backTo: beforeTurnId, limit: Math.min(dropped.length, 10) });
+        const changes = newestFirst.flatMap((turn) =>
           [...turn.entries].reverse().flatMap((entry) => (entry.kind === "files" ? [...entry.changes].reverse() : [])));
         const reversed = await reverseChanges(changes);
         files = { paths: reversed.paths, method: "edits", ...(reversed.skipped.length ? { skipped: reversed.skipped } : {}) };
