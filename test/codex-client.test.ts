@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CodexClient, CodexRpcError, appServerArgs, parseServerVersion, refusalFor } from "../src/codex/client.ts";
+import { CodexClient, CodexResponseTooLargeError, CodexRpcError, appServerArgs, parseServerVersion, refusalFor } from "../src/codex/client.ts";
 import { RuntimeCompatibilityError, RuntimeConnectionError, RuntimeProtocolError } from "../src/errors.ts";
 import { codexVersionIncompatibility } from "../src/versions.ts";
 import { NO_REPLY, fakeSpawner, until } from "./fake-app-server.ts";
@@ -102,12 +102,49 @@ test("malformed JSON fails the connection with a protocol error", async () => {
   assert.equal(client.isClosed, true);
 });
 
-test("an oversized line fails the connection", async () => {
-  const { spawn, children } = fakeSpawner({ hang: () => NO_REPLY });
+test("an oversized line that answers no request fails the connection", async () => {
+  for (const line of ["x".repeat(300), JSON.stringify({ method: "item/completed", params: { text: "x".repeat(300) } })]) {
+    const { spawn, children } = fakeSpawner({ hang: () => NO_REPLY });
+    const client = await CodexClient.connect({ cwd: "/tmp", spawnProcess: spawn, maxLineBytes: 200 });
+    const pending = client.request("hang", {});
+    children[0].raw(line);
+    await assert.rejects(pending, /exceeded the configured limit/);
+    assert.equal(client.isClosed, true);
+  }
+});
+
+test("an oversized answer fails only its own request", async () => {
+  const { spawn, children } = fakeSpawner({ hang: () => NO_REPLY, echo: (params) => ({ echoed: params.value }) });
   const client = await CodexClient.connect({ cwd: "/tmp", spawnProcess: spawn, maxLineBytes: 200 });
-  const pending = client.request("hang", {});
-  children[0].raw("x".repeat(300));
-  await assert.rejects(pending, /exceeded the configured limit/);
+  const large = client.request("hang", {});
+  const other = client.request("hang", {});
+  const seen: string[] = [];
+  client.onNotification((notification) => seen.push(notification.method));
+
+  // The answer arrives in pieces, and the rest of it is thrown away up to its newline.
+  const [largeId, otherId] = children[0].received.filter((message) => message.method === "hang").map((message) => message.id);
+  const answer = JSON.stringify({ id: largeId, result: { text: "é".repeat(400) } });
+  for (let at = 0; at < answer.length; at += 50) children[0].raw(answer.slice(at, at + 50));
+  await assert.rejects(large, (error: unknown) => error instanceof CodexResponseTooLargeError && error.method === "hang");
+  children[0].raw(`still the same line\n${JSON.stringify({ method: "turn/started", params: {} })}\n`);
+
+  assert.deepEqual(seen, ["turn/started"]);
+  children[0].raw(`${JSON.stringify({ id: otherId, result: "fine" })}\n`);
+  assert.equal(await other, "fine");
+  assert.deepEqual(await client.request("echo", { value: 1 }), { echoed: 1 });
+  assert.equal(client.isClosed, false);
+  await client.close();
+});
+
+test("a line split anywhere, even inside a character, is read whole", async () => {
+  const { spawn, children } = fakeSpawner();
+  const client = await CodexClient.connect({ cwd: "/tmp", spawnProcess: spawn });
+  const seen: unknown[] = [];
+  client.onNotification((notification) => seen.push(notification.params));
+  const bytes = Buffer.from(`${JSON.stringify({ method: "a", params: "né 🎄" })}\r\n\n${JSON.stringify({ method: "b", params: 2 })}\n`);
+  for (const byte of bytes) children[0].stdout.emit("data", Buffer.from([byte]));
+  assert.deepEqual(seen, ["né 🎄", 2]);
+  await client.close();
 });
 
 test("a child exit rejects pending requests and notifies close listeners once", async () => {

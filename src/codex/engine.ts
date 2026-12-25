@@ -75,6 +75,7 @@ import type {
 } from "../types.ts";
 import {
   CodexClient,
+  CodexResponseTooLargeError,
   CodexRpcError,
   type CodexLaunchOptions,
   type CodexNotification,
@@ -843,14 +844,33 @@ async function descendantThreadIds(client: CodexClient, threadId: string): Promi
   return [...ids];
 }
 
-/** Every turn of a thread with its items, oldest first. */
+/** Turns to ask for in one page of history when Codex's own page is too large to read: each size is tried in turn. */
+const SMALLER_HISTORY_PAGES = [10, 1] as const;
+
+/**
+ * Every turn of a thread with its items, oldest first. Codex sends a page as one message, so a page
+ * over the client's limit is asked for again with fewer turns. Rejects with `CodexResponseTooLargeError`
+ * when a single turn is over it.
+ */
 async function threadTurns(client: CodexClient, threadId: string): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
+  const smaller = [...SMALLER_HISTORY_PAGES];
+  let limit: number | undefined;
   let cursor: string | null = null;
-  for (let page = 0; page < 50; page += 1) {
-    const response: ThreadTurnsListResponse = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
-      threadId, sortDirection: "asc", itemsView: "full", ...(cursor ? { cursor } : {}),
-    });
+  /** Cursors already followed, so a repeated one ends the read rather than looping. */
+  const followed = new Set<string>();
+  for (;;) {
+    let response: ThreadTurnsListResponse;
+    try {
+      response = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
+        threadId, sortDirection: "asc", itemsView: "full", ...(limit ? { limit } : {}), ...(cursor ? { cursor } : {}),
+      });
+    } catch (error) {
+      const next = error instanceof CodexResponseTooLargeError ? smaller.shift() : undefined;
+      if (next === undefined) throw error;
+      limit = next;
+      continue;
+    }
     for (const turn of response.data) {
       turns.push({
         id: turn.id,
@@ -860,7 +880,8 @@ async function threadTurns(client: CodexClient, threadId: string): Promise<Histo
       });
     }
     cursor = response.nextCursor;
-    if (!cursor) break;
+    if (!cursor || followed.has(cursor)) break;
+    followed.add(cursor);
   }
   return turns;
 }

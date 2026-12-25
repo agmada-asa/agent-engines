@@ -121,6 +121,63 @@ test("readThread and history() give each turn's entries, file changes included",
   await engine.close();
 });
 
+/**
+ * Answers `thread/turns/list` for "long" with `sizes.length` turns, each with a reply of that many
+ * characters, a page at a time as Codex does: `limit` turns, or every turn when none is given.
+ */
+function longHistory(sizes: number[]) {
+  return (params: any) => {
+    const from = Number(params.cursor ?? 0);
+    const to = Math.min(sizes.length, from + (params.limit ?? sizes.length));
+    return {
+      data: sizes.slice(from, to).map((size, index) => ({
+        id: `turn-${from + index}`, status: "completed", items: [{ type: "agentMessage", id: `a${from + index}`, text: "x".repeat(size) }],
+      })),
+      nextCursor: to < sizes.length ? String(to) : null,
+    };
+  };
+}
+
+test("a history over the message limit is read in smaller pages, and other threads' turns keep running", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    // 36 MB in all. The first ten turns are still over the limit together, so pages go down to one turn.
+    "thread/turns/list": longHistory([20_000_000, 15_000_000, ...Array.from({ length: 58 }, () => 20_000)]),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/work" });
+  const turn = thread.run("Carry on");
+  const turnId = await turn.id;
+
+  const history = await engine.readThread("long", { cwd: "/work" });
+  assert.deepEqual(history.turns.map((each) => each.id), Array.from({ length: 60 }, (_, index) => `turn-${index}`));
+  const asked = children[0]!.requests("thread/turns/list").map((params) => params.limit);
+  assert.deepEqual(asked.slice(0, 4), [undefined, 10, 1, 1]);
+
+  complete(children[0]!, turnId!, "Still here");
+  const result = await turn.result;
+  assert.equal(result.status, "completed");
+  assert.equal(result.text, "Still here");
+  assert.equal(children.length, 1);
+  await engine.close();
+});
+
+test("a single turn over the message limit fails that read alone", async () => {
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/read": () => ({ thread: threadRecord("long"), readState: null }),
+    "thread/turns/list": longHistory([33_000_000]),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/work" });
+  const turn = thread.run("Carry on");
+  const turnId = await turn.id;
+  await assert.rejects(engine.readThread("long", { cwd: "/work" }), /thread\/turns\/list: the answer was over the 32 MB message limit/);
+  complete(children[0]!, turnId!, "Still here");
+  assert.equal((await turn.result).status, "completed");
+  assert.equal(children.length, 1);
+  await engine.close();
+});
+
 test("rename, archive and unarchive call Codex", async () => {
   const { spawn, children } = fakeSpawner(handlers({ "thread/name/set": () => ({}), "thread/archive": () => ({}), "thread/unarchive": () => ({}) }));
   const engine = new CodexEngine({ spawnProcess: spawn });

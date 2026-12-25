@@ -23,7 +23,8 @@ import { CODEX_PROTOCOL_VERSION } from "./protocol/version.ts";
 import { codexVersionIncompatibility } from "../versions.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-const DEFAULT_MAX_LINE_BYTES = 8_000_000;
+/** Largest message read from the app-server. One stored item (an image, a command's output) can be several MB, and a turn holds many. */
+const DEFAULT_MAX_LINE_BYTES = 32_000_000;
 const DEFAULT_MAX_PENDING_REQUESTS = 64;
 const DEFAULT_MAX_REQUEST_BYTES = 8_000_000;
 /** Upper bound on retained child stderr; only used to explain a failed startup. */
@@ -83,6 +84,16 @@ export class CodexRpcError extends AgentEngineError {
   }
 }
 
+/** The answer to one request was over `maxLineBytes`. Only that request fails; the connection carries on. */
+export class CodexResponseTooLargeError extends AgentEngineError {
+  constructor(readonly method: string, maxBytes: number) {
+    super(`${method}: the answer was over the ${maxBytes / 1_000_000} MB message limit.`);
+  }
+}
+
+/** The start of a JSON-RPC answer, as the app-server writes it: its request's id, then the result or error. */
+const RESPONSE_START = /^\s*\{\s*"id"\s*:\s*(\d+)\s*,\s*"(?:result|error)"\s*:/u;
+
 /** Launch flags for the child; nothing is switched off unless asked. */
 export interface CodexLaunchOptions {
   /** `--disable <feature>` for each. */
@@ -111,6 +122,10 @@ export interface CodexClientOptions {
   /** Client name sent on `initialize`. */
   clientName?: string;
   requestTimeoutMs?: number;
+  /**
+   * Largest message to read, 32 MB by default. A larger answer fails its request with
+   * `CodexResponseTooLargeError`; any other larger message closes the connection.
+   */
   maxLineBytes?: number;
   maxPendingRequests?: number;
   maxRequestBytes?: number;
@@ -202,7 +217,11 @@ export class CodexClient {
   private readonly closeListeners = new Set<(error: Error) => void>();
   private readonly pending = new Map<number, PendingRequest>();
   private nextRequestId = 1;
-  private inputBuffer = "";
+  /** The line being read, in the pieces it arrived in: joined once at its end, so a long line stays cheap. */
+  private lineParts: string[] = [];
+  private lineBytes = 0;
+  /** True while the rest of an oversized answer is thrown away, up to its newline. */
+  private skippingLine = false;
   private stderrTail = "";
   private initialized = false;
   private closed = false;
@@ -339,23 +358,68 @@ export class CodexClient {
 
   private handleStdoutChunk(chunk: unknown): void {
     if (this.closed) return;
-    this.inputBuffer += this.decoder.write(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array));
-    let newlineIndex = this.inputBuffer.indexOf("\n");
-    while (newlineIndex >= 0 && !this.closed) {
-      const line = this.inputBuffer.slice(0, newlineIndex).replace(/\r$/u, "");
-      this.inputBuffer = this.inputBuffer.slice(newlineIndex + 1);
-      if (Buffer.byteLength(line) > this.maxLineBytes) return this.failProtocol("Codex app-server JSONL line exceeded the configured limit.");
+    const text = this.decoder.write(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk as Uint8Array));
+    let start = 0;
+    let newlineIndex = text.indexOf("\n");
+    while (newlineIndex >= 0) {
+      this.addToLine(text.slice(start, newlineIndex));
+      if (this.closed) return;
+      const line = this.takeLine();
       if (line.trim()) this.handleLine(line);
-      newlineIndex = this.inputBuffer.indexOf("\n");
+      // Handling a line can close the connection.
+      if (this.closed) return;
+      start = newlineIndex + 1;
+      newlineIndex = text.indexOf("\n", start);
     }
-    if (Buffer.byteLength(this.inputBuffer) > this.maxLineBytes) this.failProtocol("Codex app-server JSONL line exceeded the configured limit.");
+    this.addToLine(text.slice(start));
+  }
+
+  /** Adds text to the line being read, giving up on the line once it passes the limit. */
+  private addToLine(text: string): void {
+    if (!text || this.skippingLine) return;
+    this.lineParts.push(text);
+    this.lineBytes += Buffer.byteLength(text);
+    if (this.lineBytes > this.maxLineBytes) this.refuseLine();
+  }
+
+  /** Ends the line being read and returns it; empty when it was refused. */
+  private takeLine(): string {
+    const line = this.lineParts.join("");
+    this.lineParts = [];
+    this.lineBytes = 0;
+    this.skippingLine = false;
+    return line;
+  }
+
+  /**
+   * Refuses a line over the limit. When it answers a request, only that request fails and the rest of
+   * the line is skipped: every thread shares this connection, so closing it would end their turns too.
+   * A notification or server request can't be dropped without losing events, so it closes the connection.
+   */
+  private refuseLine(): void {
+    const id = this.lineParts.join("").match(RESPONSE_START)?.[1];
+    if (id === undefined) return this.failProtocol("Codex app-server JSONL line exceeded the configured limit.");
+    this.lineParts = [];
+    this.skippingLine = true;
+    const pending = this.takePending(Number(id));
+    pending?.reject(new CodexResponseTooLargeError(pending.method, this.maxLineBytes));
+  }
+
+  /** Removes a request waiting for its answer and stops its timeout; undefined when nothing waits under that id. */
+  private takePending(id: number): PendingRequest | undefined {
+    const pending = this.pending.get(id);
+    if (!pending) return undefined;
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    return pending;
   }
 
   /** Rejects an unterminated final line instead of silently dropping it. */
   private handleStdoutEnd(): void {
     if (this.closed) return;
-    this.inputBuffer += this.decoder.end();
-    if (this.inputBuffer.trim()) this.failProtocol("Codex app-server ended with an incomplete JSONL message.");
+    this.addToLine(this.decoder.end());
+    if (this.closed) return;
+    if (this.skippingLine || this.takeLine().trim()) this.failProtocol("Codex app-server ended with an incomplete JSONL message.");
   }
 
   /** Dispatches one message: response, notification or server request. */
@@ -378,10 +442,8 @@ export class CodexClient {
       return;
     }
     if (typeof id !== "number") return this.failProtocol("Codex JSON-RPC response has an invalid id.");
-    const pending = this.pending.get(id);
+    const pending = this.takePending(id);
     if (!pending) return;
-    this.pending.delete(id);
-    clearTimeout(pending.timer);
     if (isRecord(message.error)) {
       const text = typeof message.error.message === "string" ? message.error.message : "request failed";
       const code = typeof message.error.code === "number" ? message.error.code : undefined;

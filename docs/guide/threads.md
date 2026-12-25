@@ -19,6 +19,8 @@ await thread.run("The edited prompt");
 
 `listThreads({ cwd, search, limit, archived })` lists threads newest first, including ones started outside this library. `limit` defaults to 50, and `archived` (Codex) lists archived threads instead of active ones. Codex leaves subagents out.
 
+A long Codex history is read in pages, with fewer turns in each when they're large. Codex sends a page as one message, and the engine reads messages up to 32 MB. If a single turn is larger than that, `history()`, `readThread()` and `rewind()` reject for that thread, and turns running on other threads carry on.
+
 ### How files come back
 
 `rewind` reports how it restored files as `files.method`:
