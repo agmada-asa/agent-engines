@@ -21,7 +21,7 @@ await thread.run("The edited prompt");
 
 Codex answers from its thread database, as its own client does, so a list or a search is quick however many threads are stored. It reads the session files themselves, which can take seconds, for archived threads and when the database knows of no thread to list. So a session file copied in by hand, while Codex has other threads for that folder, is not listed until Codex next reads the files; `resumeThread` opens it either way.
 
-A long Codex history is read in pages, with fewer turns in each when they're large. Codex sends a page as one message, and the engine reads messages up to 32 MB. If a single turn is larger than that, `history()`, `readThread()` and `rewind()` reject for that thread, and turns running on other threads carry on.
+A long Codex history is read in pages, with fewer turns in each when they're large. Codex sends a page as one message, and the engine reads messages up to 32 MB. If a single turn is larger than that, `history()` and `readThread()` reject for that thread, and turns running on other threads carry on. `rewind()` doesn't read the turns it keeps, and reads the ones it drops only to undo their edits (`files: true` with no snapshot), so it rejects only when one of those is over the limit.
 
 ### How files come back
 

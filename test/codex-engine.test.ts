@@ -584,7 +584,24 @@ test("lastTurn reads the latest turn's status and reply from Codex", async () =>
   const engine = new CodexEngine({ spawnProcess: spawn });
   const thread = await engine.resumeThread(THREAD, { cwd: "/tmp" });
   assert.deepEqual(await thread.lastTurn(), { turnId: "turn-7", status: "interrupted", text: "Partial" });
-  assert.deepEqual(children[0].requests("thread/turns/list")[0], { threadId: THREAD, sortDirection: "desc", limit: 1, itemsView: "full" });
+  // A summary leaves out what a turn that stopped early said last, so all of it is read.
+  const asked = { threadId: THREAD, sortDirection: "desc", limit: 1 };
+  assert.deepEqual(children[0].requests("thread/turns/list"), [{ ...asked, itemsView: "summary" }, { ...asked, itemsView: "full" }]);
+  await engine.close();
+});
+
+test("lastTurn reads a finished turn's reply without its tool output", async () => {
+  const answer = { type: "agentMessage", id: "m2", text: "All done." };
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/turns/list": (params: any) => ({
+      data: [{ id: "turn-8", status: "completed", error: null, items: params.itemsView === "summary" ? [answer] : [{ type: "commandExecution", id: "c1" }, answer] }],
+      nextCursor: null, backwardsCursor: null,
+    }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.resumeThread(THREAD, { cwd: "/tmp" });
+  assert.deepEqual(await thread.lastTurn(), { turnId: "turn-8", status: "completed", text: "All done." });
+  assert.deepEqual(children[0].requests("thread/turns/list").map((params: any) => params.itemsView), ["summary"]);
   await engine.close();
 });
 
