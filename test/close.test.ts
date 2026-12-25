@@ -41,13 +41,23 @@ test("close() stops a runtime that never finishes starting", async () => {
   }
 });
 
-test("close() tells Codex about more threads than it takes requests at once", async () => {
+test("close() ends every running turn as interrupted, however many threads there are and even if Codex never answers", async (context) => {
   let opened = 0;
-  const { spawn, children } = fakeSpawner({ "thread/start": () => ({ thread: { id: `many-${++opened}` }, model: "gpt-6-luna" }), "thread/unsubscribe": () => ({}) });
+  const { spawn } = fakeSpawner({
+    "thread/start": () => ({ thread: { id: `many-${++opened}` }, model: "gpt-6-luna" }),
+    "turn/start": (params: any) => ({ turn: { id: `turn-of-${params.threadId}`, items: [], status: "inProgress" } }),
+    "thread/unsubscribe": () => NO_REPLY,
+  });
   const engine = new CodexEngine({ spawnProcess: spawn });
-  for (let count = 0; count < 100; count += 1) await engine.startThread({ cwd: "/tmp" });
-  await engine.close();
-  assert.equal(children[0]!.requests("thread/unsubscribe").length, 100);
+  const turns = [];
+  for (let count = 0; count < 100; count += 1) turns.push((await engine.startThread({ cwd: "/tmp" })).run("Carry on"));
+  for (const turn of turns) await turn.id;
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const closing = engine.close();
+  context.mock.timers.tick(5_000);
+  await closing;
+  const ended = await Promise.all(turns.map(async (turn) => (await turn.result).status));
+  assert.deepEqual([...new Set(ended)], ["interrupted"]);
 });
 
 for (const [name, { engine, told, stopped }] of Object.entries(engines)) {
