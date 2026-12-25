@@ -432,8 +432,8 @@ async function agentRoles(agents: NonNullable<ThreadOptions["agents"]>): Promise
 /** The rewinds waiting on one thread. */
 interface RewindQueue {
   last: Promise<unknown>;
-  /** One of them put files back and then Codex kept the turns, so what those turns recorded is already undone. */
-  editsUndone: boolean;
+  /** Turns whose files one of them began to put back. Any still on the thread were kept when it failed. */
+  undone: Set<string>;
 }
 
 /** Codex through `codex app-server`. */
@@ -728,18 +728,11 @@ export class CodexEngine implements Engine {
   /**
    * @internal Runs a thread's rewinds one after another, whichever handle on it asked. Two at once would
    * each undo the edits of turns they both drop, and the second undo can hit the same text elsewhere.
-   * `editsUndone` tells a rewind that one before it undid edits whose turns are still on the thread.
+   * They share `undone`: each adds the turns it is about to undo, and looks there for ones already done.
    */
-  rewindInTurn<T>(threadId: string, rewind: (editsUndone: boolean) => Promise<T>): Promise<T> {
-    const queue: RewindQueue = this.rewinds.get(threadId) ?? { last: Promise.resolve(), editsUndone: false };
-    const next = async () => {
-      try {
-        return await rewind(queue.editsUndone);
-      } catch (error) {
-        if (error instanceof ConversationRevertError) queue.editsUndone = true;
-        throw error;
-      }
-    };
+  rewindInTurn<T>(threadId: string, rewind: (undone: Set<string>) => Promise<T>): Promise<T> {
+    const queue: RewindQueue = this.rewinds.get(threadId) ?? { last: Promise.resolve(), undone: new Set() };
+    const next = () => rewind(queue.undone);
     const mine = queue.last.then(next, next);
     queue.last = mine;
     this.rewinds.set(threadId, queue);
@@ -748,6 +741,11 @@ export class CodexEngine implements Engine {
     };
     mine.then(ended, ended);
     return mine;
+  }
+
+  /** @internal Whether a turn is running on a thread, whichever handle on it started the turn. */
+  turnRunning(threadId: string): boolean {
+    return [...this.threads].some((thread) => thread.id === threadId && thread.activeTurn !== undefined);
   }
 
   /** @internal Forgets a closed thread. */
@@ -1284,32 +1282,38 @@ class CodexThread implements Thread {
    */
   async rewind(beforeTurnId: string, options: { files?: boolean } = {}): Promise<RewindResult> {
     this.refuseWhileRunning();
-    return this.engine.rewindInTurn(this.id, (editsUndone) => this.rewindNow(beforeTurnId, options, editsUndone));
+    return this.engine.rewindInTurn(this.id, (undone) => this.rewindNow(beforeTurnId, options, undone));
   }
 
   private refuseWhileRunning(): void {
-    if (this.activeTurn) throw new AgentEngineError("A turn is running; rewind after it ends.");
+    if (this.activeTurn || this.engine.turnRunning(this.id)) throw new AgentEngineError("A turn is running; rewind after it ends.");
   }
 
-  private async rewindNow(beforeTurnId: string, options: { files?: boolean }, editsUndone: boolean): Promise<RewindResult> {
+  private async rewindNow(beforeTurnId: string, options: { files?: boolean }, undone: Set<string>): Promise<RewindResult> {
     const client = await this.ready();
     // Only the turns' IDs are needed here, not everything they did.
     const turns = await threadTurns(client, this.id, { itemsView: "notLoaded" });
     const index = turns.findIndex((turn) => turn.id === beforeTurnId);
     if (index < 0) throw new AgentEngineError(`No turn ${beforeTurnId} on this thread.`);
     const dropped = turns.slice(index);
+    // Added before the first file is touched, so a rewind that stops partway counts too.
+    const undoing = () => dropped.forEach((turn) => undone.add(turn.id));
     let files: RewindResult["files"];
     if (options.files) {
       const store = await this.checkpointStore();
       const tree = store?.get(beforeTurnId);
       if (tree) {
         this.refuseWhileRunning();
+        undoing();
         files = { ...(await restoreTree(this.options.cwd, tree)), method: "checkpoint" };
       } else {
         // Undoing the same edits again could take the same text away from a turn that's kept.
-        if (editsUndone) throw new AgentEngineError("The rewind before this one put files back, but its turns are still on the thread, so this one changed nothing.");
+        if (dropped.some((turn) => undone.has(turn.id))) {
+          throw new AgentEngineError("A rewind before this one began to undo the same edits, but its turns are still on the thread, so this one changed nothing.");
+        }
         const newestFirst = await threadTurns(client, this.id, { newest: { backTo: beforeTurnId, count: dropped.length } });
         this.refuseWhileRunning();
+        undoing();
         const changes = newestFirst.flatMap((turn) =>
           [...turn.entries].reverse().flatMap((entry) => (entry.kind === "files" ? [...entry.changes].reverse() : [])));
         const reversed = await reverseChanges(changes);

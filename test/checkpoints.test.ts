@@ -408,10 +408,12 @@ test("a Codex rewind asked for before a turn started doesn't drop that turn", as
     "turn/start": () => ({ turn: { id: "turn-31", items: [], status: "inProgress" } }),
   });
   const engine = new CodexEngine({ spawnProcess: spawn });
-  const thread = await engine.resumeThread("t1", { cwd: dir });
-  const rewinds = Promise.allSettled([thread.rewind("turn-28", { files: true }), thread.rewind("turn-20")]);
-  const turn = thread.run("a new prompt");
+  const [thread, other] = [await engine.resumeThread("t1", { cwd: dir }), await engine.resumeThread("t1", { cwd: dir })];
+  // The prompt goes through the second handle, which the rewinds have to ask about too.
+  const rewinds = Promise.allSettled([thread.rewind("turn-28", { files: true }), thread.rewind("turn-20"), other.rewind("turn-25")]);
+  const turn = other.run("a new prompt");
   for (const rewind of await rewinds) assert.match(String((rewind as PromiseRejectedResult).reason), /A turn is running/u);
+  await assert.rejects(thread.rewind("turn-28"), /A turn is running/u);
   assert.deepEqual(reverts, []);
   assert.equal(await readFile(file, "utf8"), lines(31));
   assert.equal(await turn.id, "turn-31");
@@ -434,13 +436,16 @@ test("when Codex keeps the turns of a rewind that put files back, the ones waiti
   });
   const engine = new CodexEngine({ spawnProcess: spawn });
   const thread = await engine.resumeThread("t1", { cwd: dir });
-  const [first, second, chat, last] = await Promise.allSettled([
-    thread.rewind("turn-28", { files: true }), thread.rewind("turn-10", { files: true }), thread.rewind("turn-29"), thread.rewind("turn-5", { files: true }),
+  const [first, second, chat, third, dropped, last] = await Promise.allSettled([
+    thread.rewind("turn-28", { files: true }), thread.rewind("turn-10", { files: true }),
+    thread.rewind("turn-29"), thread.rewind("turn-5", { files: true }),
+    thread.rewind("turn-28"), thread.rewind("turn-20", { files: true }),
   ]);
   assert.ok((first as PromiseRejectedResult).reason instanceof ConversationRevertError);
-  for (const waiting of [second, last]) assert.match(String((waiting as PromiseRejectedResult).reason), /its turns are still on the thread, so this one changed nothing/u);
-  assert.equal(chat.status, "fulfilled", "a rewind of the conversation alone still goes ahead");
-  assert.equal(await readFile(file, "utf8"), lines(28), "only the first rewind's turns are undone, and once");
+  for (const waiting of [second, third]) assert.match(String((waiting as PromiseRejectedResult).reason), /its turns are still on the thread, so this one changed nothing/u);
+  assert.deepEqual([chat.status, dropped.status], ["fulfilled", "fulfilled"], "rewinds of the conversation alone still go ahead");
+  assert.equal(last.status, "fulfilled", "once the undone turns are gone, files can be put back again");
+  assert.equal(await readFile(file, "utf8"), lines(20), "every dropped turn is undone, and once");
   await engine.close();
 });
 
