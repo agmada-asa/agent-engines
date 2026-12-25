@@ -158,6 +158,18 @@ test("a snapshot has a flagged file's edit even when git has since recorded the 
   }
 });
 
+test("a snapshot has the change to a flagged file whose name isn't UTF-8", async () => {
+  const dir = await repository();
+  const git = (args: string[], input?: Buffer) => execFileSync("git", args, { cwd: dir, encoding: "latin1", ...(input ? { input } : {}) });
+  // Written straight into the index, since macOS can't hold such a file. Being gone from the folder is the change.
+  const blob = git(["rev-parse", "HEAD:tracked.txt"]).trim();
+  git(["update-index", "-z", "--index-info"], Buffer.from(`100644 ${blob} 0\tcaf\xe9.txt\0`, "latin1"));
+  git(["commit", "-qm", "a Latin-1 name"]);
+  git(["update-index", "--assume-unchanged", "-z", "--stdin"], Buffer.from("caf\xe9.txt\0", "latin1"));
+  assert.match(git(["ls-files", "-v", "-z"]), /h caf\xe9\.txt/u, "the file is flagged");
+  assert.equal(git(["ls-tree", "--name-only", "-z", await snapshotTree(dir)]), ".gitignore\0tracked.txt\0");
+});
+
 test("snapshots leave a split index's shared part alone, so the repository's own index can still be read", async () => {
   const dir = await repository();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });

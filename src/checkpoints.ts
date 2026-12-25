@@ -69,6 +69,8 @@ async function copyIndex(repository: { top: string; gitDir: string }, index: str
     // too. Git doesn't keep a true record of a flagged file's size and time either, so those entries are written
     // again with neither flag nor record, and the files are read.
     const flagged = (await git(repository.top, ["ls-files", "-v", "-s", "-z"], env)).split("\0").filter((entry) => /^[a-zS]/u.test(entry));
+    // A name that isn't UTF-8 is garbled by now, so writing it again would add a made-up file and leave the real one flagged.
+    if (flagged.some((entry) => entry.includes("\uFFFD"))) return false;
     // A sparse checkout marks the files it leaves out the same way. Writing those again is safe only because
     // `git add -u` leaves paths outside its patterns alone, rather than recording them as deleted.
     if (flagged.length) await git(repository.top, ["update-index", "-z", "--index-info"], env, flagged.map((entry) => `${entry.slice(2)}\0`).join(""));
