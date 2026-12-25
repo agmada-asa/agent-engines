@@ -100,6 +100,35 @@ test("listThreads leaves subagents out and maps each thread", async () => {
   await engine.close();
 });
 
+test("listThreads asks Codex's database, and has the session files read only when it may not know", async () => {
+  /** Threads the fake's database knows of, and those only its session files hold. */
+  let database = ["t1"];
+  const { spawn, children } = fakeSpawner(handlers({
+    "thread/list": (params: any) => ({ data: (params.useStateDbOnly ? database : ["t1", "on-disk"]).map((id) => threadRecord(id)), nextCursor: null }),
+  }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const ids = async (options?: Parameters<typeof engine.listThreads>[0]) => (await engine.listThreads(options)).map((thread) => thread.id);
+  let seen = 0;
+  /** Whether each request since the last call was for the database alone. */
+  const databaseOnly = () => {
+    const requests = children[0]!.requests("thread/list").slice(seen);
+    seen += requests.length;
+    return requests.map((params) => params.useStateDbOnly ?? false);
+  };
+
+  assert.deepEqual(await ids({ cwd: "/work" }), ["t1"]);
+  assert.deepEqual(databaseOnly(), [true]);
+  // The database can lack archived threads that are on disk.
+  assert.deepEqual(await ids({ archived: true }), ["t1", "on-disk"]);
+  assert.deepEqual(databaseOnly(), [false]);
+  database = [];
+  assert.deepEqual(await ids({ cwd: "/work" }), ["t1", "on-disk"], "a database with no thread to list is checked against the files");
+  assert.deepEqual(databaseOnly(), [true, false]);
+  assert.deepEqual(await ids({ search: "nothing like it" }), [], "a search that matches nothing is not");
+  assert.deepEqual(databaseOnly(), [true]);
+  await engine.close();
+});
+
 test("readThread and history() give each turn's entries, file changes included", async () => {
   const { spawn } = fakeSpawner(handlers({ "thread/read": () => ({ thread: threadRecord(THREAD), readState: null }) }));
   const engine = new CodexEngine({ spawnProcess: spawn });
