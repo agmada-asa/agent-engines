@@ -465,13 +465,19 @@ test("a usage or sign-in check held up by the network fails alone, and running t
   const turn = thread.run("Take your time");
   await turn.id;
   offline = true;
-  await assert.rejects(engine.usage(), /timed out: account\/rateLimits\/read/);
+  await assert.rejects(engine.usage(), /timed out: account\/read/);
+  assert.equal(children[0].requests("account/rateLimits/read").length, 0, "one timeout, not two in a row");
   await engine.availability();
   assert.equal(children.length, 1, "the same app-server is still serving");
   children[0].notify("turn/completed", { threadId: THREAD, turn: { id: "turn-1", status: "completed", items: [{ type: "agentMessage", id: "m", text: "Done" }], error: null } });
   const result = await turn.result;
   assert.equal(result.status, "completed");
   assert.equal(result.text, "Done");
+  // With no turn to protect, an app-server that doesn't answer is replaced, in case it is the one stuck.
+  await assert.rejects(engine.usage(), /timed out: account\/read/);
+  offline = false;
+  assert.equal((await engine.availability()).ready, true);
+  assert.equal(children.length, 2);
   await engine.close();
 });
 
