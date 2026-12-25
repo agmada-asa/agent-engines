@@ -18,7 +18,7 @@ import { isTextMedia, localFileSearch, readFileInput } from "../files.ts";
 import { seedPreamble } from "../handoff.ts";
 import { reviewPrompt } from "../review.ts";
 import { acpRuntimeVersion, acpUpdateRuntime, type AcpUpdater } from "../runtime-updates.ts";
-import { TurnHandle, emitTo, inputParts, prefixInput } from "../turn.ts";
+import { TurnHandle, closeThreads, emitTo, inputParts, prefixInput } from "../turn.ts";
 import type {
   AgentEvent,
   AgentRequest,
@@ -392,7 +392,7 @@ export class AcpEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const thread of [...this.threads]) await thread.close().catch(() => undefined);
+    await closeThreads(this.threads);
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;
