@@ -538,25 +538,36 @@ export class CodexEngine implements Engine {
   async listThreads(options: ListThreadsOptions = {}): Promise<ThreadSummary[]> {
     const client = await this.connection();
     const limit = options.limit ?? 50;
-    const threads: ThreadSummary[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < 20 && threads.length < limit; page += 1) {
-      const params: ThreadListParams = {
-        limit: Math.min(100, limit - threads.length),
-        sortKey: "updated_at",
-        archived: options.archived ?? false,
-        // Subagents are listed under their parent, not as threads of their own.
-        sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown"],
-        ...(options.cwd ? { cwd: options.cwd } : {}),
-        ...(options.search ? { searchTerm: options.search } : {}),
-        ...(cursor ? { cursor } : {}),
-      };
-      const response: ThreadListResponse = await client.request<ThreadListResponse>("thread/list", params);
-      threads.push(...response.data.map((thread) => codexThreadSummary(thread, options.archived ?? false)));
-      cursor = response.nextCursor;
-      if (!cursor) break;
-    }
-    return threads.slice(0, limit);
+    const archived = options.archived ?? false;
+    const list = async (useStateDbOnly: boolean): Promise<ThreadSummary[]> => {
+      const threads: ThreadSummary[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < 20 && threads.length < limit; page += 1) {
+        const params: ThreadListParams = {
+          limit: Math.min(100, limit - threads.length),
+          sortKey: "updated_at",
+          archived,
+          // Subagents are listed under their parent, not as threads of their own.
+          sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown"],
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.search ? { searchTerm: options.search } : {}),
+          ...(useStateDbOnly ? { useStateDbOnly } : {}),
+          ...(cursor ? { cursor } : {}),
+        };
+        const response: ThreadListResponse = await client.request<ThreadListResponse>("thread/list", params);
+        threads.push(...response.data.map((thread) => codexThreadSummary(thread, archived)));
+        cursor = response.nextCursor;
+        if (!cursor) break;
+      }
+      return threads.slice(0, limit);
+    };
+    // By default Codex reads its session files on every call, which takes seconds on a large store. Its
+    // database answers at once, and Codex's own client uses it the same way: the files are read for
+    // archived threads, which the database can miss, and when it knows of no thread. A search that
+    // matches nothing is an ordinary answer, so it stays with the database.
+    if (archived) return list(false);
+    const known = await list(true);
+    return known.length || options.search ? known : list(false);
   }
 
   async readThread(threadId: string, _options: { cwd: string }): Promise<ThreadHistory> {
