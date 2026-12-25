@@ -23,13 +23,17 @@ import type { FileChange } from "./types.ts";
 /** Untracked files larger than this are left out of a snapshot, as Codex did. */
 const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
 
-/** Runs git in `cwd`; rejects with its stderr. Paths are literal, so a file named `[id].tsx` is not a glob. */
-function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
+/** Runs git in `cwd`, giving it `input` to read; rejects with its stderr. Paths are literal, so a file named `[id].tsx` is not a glob. */
+function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", args, { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(new AgentEngineError(`git ${args[0]} failed: ${String(stderr || error.message).trim()}`, { cause: error }));
       else resolve(stdout);
     });
+    if (input === undefined) return;
+    // Git can exit before it has read everything; its exit code says why.
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(input);
   });
 }
 
@@ -61,10 +65,9 @@ async function copyIndex(repository: { top: string; gitDir: string }, index: str
       if (/^[a-z]/u.test(entry)) overlooked.push(entry.slice(2));
       if (/^S/iu.test(entry)) skipped.push(entry.slice(2));
     }
-    // A sparse checkout marks the files it leaves out the same way, and those are to stay marked.
-    const sparse = skipped.length > 0 && (await git(repository.top, ["config", "--type=bool", "core.sparseCheckout"]).catch(() => "")).trim() === "true";
-    await inBatches(overlooked, (paths) => git(repository.top, ["update-index", "--no-assume-unchanged", "--", ...paths], env));
-    if (!sparse) await inBatches(skipped, (paths) => git(repository.top, ["update-index", "--no-skip-worktree", "--", ...paths], env));
+    // A sparse checkout marks the files it leaves out the same way; `read-tree` marks those again from its patterns.
+    if (overlooked.length) await git(repository.top, ["update-index", "--no-assume-unchanged", "-z", "--stdin"], env, overlooked.join("\0"));
+    if (skipped.length) await git(repository.top, ["update-index", "--no-skip-worktree", "-z", "--stdin"], env, skipped.join("\0"));
     return true;
   } catch {
     return false;
