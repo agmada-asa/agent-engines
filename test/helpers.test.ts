@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
+import { reverseDiff } from "../src/checkpoints.ts";
 import { unifiedDiff, wholeFileDiff } from "../src/diff.ts";
 import { attachedFilesNote, fuzzyScore, isTextMedia, localFileSearch, mediaTypeOf, readFileInput, saveAttachment } from "../src/files.ts";
 import { renderTranscript, responsesItems, seedPreamble } from "../src/handoff.ts";
@@ -82,6 +83,42 @@ test("unifiedDiff: changes seven unchanged lines apart make two hunks, as diff -
 test("unifiedDiff: a change to the final newline alone is marked, as diff -U3 does", () => {
   assert.equal(unifiedDiff("a\nb", "a\nb\n"), ["@@ -1,2 +1,2 @@", " a", "-b", "\\ No newline at end of file", "+b"].join("\n"));
   assert.equal(unifiedDiff("a\n", "a"), ["@@ -1,1 +1,1 @@", "-a", "+a", "\\ No newline at end of file"].join("\n"));
+});
+
+/** `count` lines of code, some of them repeated as closing braces are. */
+const longText = (count: number) => Array.from({ length: count }, (_, i) => (i % 5 ? `line ${i}` : "}"));
+
+test("unifiedDiff: a small edit to a long file is a small diff", () => {
+  const before = longText(30_000);
+  const after = before.slice();
+  after[15_001] = "changed";
+  assert.equal(unifiedDiff(before.join("\n") + "\n", after.join("\n") + "\n"), [
+    "@@ -14999,7 +14999,7 @@", " line 14998", " line 14999", " }", "-line 15001", "+changed", " line 15002", " line 15003", " line 15004",
+  ].join("\n"));
+});
+
+test("unifiedDiff: edits far apart in a long file are each their own hunk, and undo exactly", () => {
+  const before = longText(9_000);
+  const after = before.slice();
+  after[8_999] = "last";
+  after.splice(6_001, 2);
+  after.splice(3_001, 0, "added", "added too");
+  after[1] = "first";
+  const [a, b] = [before.join("\n") + "\n", after.join("\n") + "\n"];
+  const diff = unifiedDiff(a, b);
+  assert.deepEqual(diff.split("\n").filter((line) => line.startsWith("@@")), [
+    "@@ -1,5 +1,5 @@", "@@ -2999,6 +2999,8 @@", "@@ -5999,8 +6001,6 @@", "@@ -8997,4 +8997,4 @@",
+  ]);
+  assert.equal(reverseDiff(b, diff), a);
+});
+
+test("unifiedDiff: a long file rewritten from end to end is one hunk", () => {
+  const before = longText(5_000).map((line, i) => `${line} ${i}`);
+  const after = before.map((line) => `${line}!`);
+  const diff = unifiedDiff(before.join("\n") + "\n", after.join("\n") + "\n").split("\n");
+  assert.equal(diff[0], "@@ -1,5000 +1,5000 @@");
+  assert.equal(diff.filter((line) => line.startsWith("-")).length, 5_000);
+  assert.equal(diff.filter((line) => line.startsWith("+")).length, 5_000);
 });
 
 test("unifiedDiff: an empty before is a whole-file add", () => {

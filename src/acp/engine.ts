@@ -18,7 +18,7 @@ import { isTextMedia, localFileSearch, readFileInput } from "../files.ts";
 import { seedPreamble } from "../handoff.ts";
 import { reviewPrompt } from "../review.ts";
 import { acpRuntimeVersion, acpUpdateRuntime, type AcpUpdater } from "../runtime-updates.ts";
-import { TurnHandle, emitTo, inputParts, prefixInput } from "../turn.ts";
+import { TurnHandle, closeThreads, emitTo, inputParts, prefixInput } from "../turn.ts";
 import type {
   AgentEvent,
   AgentRequest,
@@ -154,6 +154,8 @@ function modeId(modes: Json | undefined, options: readonly Json[], mode: ThreadM
 export class AcpEngine implements Engine {
   readonly provider = "acp" as const;
   private client?: Promise<AcpClient>;
+  /** The newest agent process, whether or not it has finished starting. */
+  private newest?: AcpClient;
   private init?: AcpInit;
   private readonly threads = new Set<AcpThread>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
@@ -392,7 +394,9 @@ export class AcpEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const thread of [...this.threads]) await thread.close().catch(() => undefined);
+    await closeThreads(this.threads);
+    // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
+    await this.newest?.close();
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;
@@ -439,6 +443,7 @@ export class AcpEngine implements Engine {
       ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       onRequest: (method, params) => this.agentRequest(method, params),
     });
+    this.newest = client;
     client.onNotification((method, params) => {
       if (method !== "session/update") return;
       const sessionId = record(params)?.sessionId;
@@ -1038,6 +1043,10 @@ class AcpThread implements Thread {
     });
     turn.setId(randomUUID());
     this.current = turn;
+    // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+    });
     this.interrupting = false;
     this.normalizer.startTurn(turn.turnId!, prompt);
     this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "turn.started" });

@@ -25,7 +25,7 @@ import {
 import { CheckpointStore, restoreTree, reverseChanges, snapshotTree } from "../checkpoints.ts";
 import { attachedFilesNote, privateTempDir, saveAttachment } from "../files.ts";
 import { responsesItems } from "../handoff.ts";
-import { TurnHandle, emitTo, inputParts, parseOutput } from "../turn.ts";
+import { TurnHandle, closeThreads, emitTo, inputParts, parseOutput } from "../turn.ts";
 import type {
   Access,
   AgentEvent,
@@ -431,6 +431,8 @@ async function agentRoles(agents: NonNullable<ThreadOptions["agents"]>): Promise
 export class CodexEngine implements Engine {
   readonly provider = "codex" as const;
   private client?: Promise<CodexClient>;
+  /** Stops the newest app-server, whether or not it has finished starting. */
+  private stopping?: AbortController;
   private readonly threads = new Set<CodexThread>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly logins = new Map<string, (outcome: { success: boolean; error?: string }) => void>();
@@ -680,7 +682,9 @@ export class CodexEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const thread of [...this.threads]) await thread.close().catch(() => undefined);
+    await closeThreads(this.threads);
+    // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
+    this.stopping?.abort();
     const client = await this.client?.catch(() => undefined);
     await client?.close();
     this.client = undefined;
@@ -730,7 +734,9 @@ export class CodexEngine implements Engine {
   }
 
   private async connect(): Promise<CodexClient> {
+    this.stopping = new AbortController();
     const client = await CodexClient.connect({
+      signal: this.stopping.signal,
       cwd: this.options.cwd ?? homedir(),
       env: codexEnvironment(this.options),
       ...(this.options.executable ? { executable: this.options.executable } : {}),
@@ -1386,7 +1392,16 @@ class CodexThread implements Thread {
       interrupt: () => this.interrupt(turn),
     });
     this.current = turn;
+    this.releaseWhenDone(turn);
     return turn;
+  }
+
+  /** Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all. */
+  private releaseWhenDone(turn: TurnHandle): void {
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+      if (this.tierReportedFor === turn) this.tierReportedFor = undefined;
+    });
   }
 
   /** The connection, resuming the thread first if the child was restarted. */

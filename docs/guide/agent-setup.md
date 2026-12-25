@@ -106,7 +106,7 @@ For Codex or an ACP agent, swap the `createEngine` call and leave out `model` to
 
 Follow the patterns in [Getting started](https://agent-engines.allenasa.com/guide/getting-started.md), and start from the closest app in `node_modules/agent-engines/examples/` where one fits. The ones that are easy to get wrong:
 
-- **One engine per runtime, kept for the life of the app.** `createEngine` starts nothing until first use. Call `engine.close()` on shutdown.
+- **One engine per runtime, kept for the life of the app.** `createEngine` starts nothing until first use. Call `engine.close()` on shutdown; a Codex or ACP agent that has stopped answering is stopped after five seconds.
 - **Save `thread.id`** and use `engine.resumeThread(id, { cwd })` to continue a conversation later, with the same `cwd`.
 - **Close threads you're not using.** Each Claude thread holds its own process.
 - **`turn.result` never rejects.** Check `result.status` and `result.error.kind` rather than wrapping it in `try`.

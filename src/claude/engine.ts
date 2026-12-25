@@ -48,7 +48,7 @@ import { claudeSessionVersion, runtimeVersion, updateRuntime } from "../runtime-
 import { attachedFilesNote, isTextMedia, localFileSearch, mediaTypeOf, readFileInput, saveAttachment } from "../files.ts";
 import { seedPreamble } from "../handoff.ts";
 import { reviewPrompt } from "../review.ts";
-import { TurnHandle, emitTo, inputParts, parseOutput, prefixInput } from "../turn.ts";
+import { TurnHandle, bounded, emitTo, inputParts, parseOutput, prefixInput } from "../turn.ts";
 import type {
   Access,
   AgentEvent,
@@ -117,17 +117,6 @@ const SETTLE_LIMIT_MS = 5_000;
 
 /** Longest an interrupt waits for steers sent before it to reach Claude. */
 const FLUSH_LIMIT_MS = 2_000;
-
-/** Waits for `work` to settle, for at most `ms`. Never rejects. */
-async function bounded(work: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const limit = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
-  await Promise.race([work.then(() => undefined, () => undefined), limit]);
-  clearTimeout(timer);
-}
 
 /** Built-in tools that change files or run commands; off in `read-only` access. */
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"];
@@ -1190,6 +1179,10 @@ class ClaudeThread implements Thread {
     });
     turn.setId(randomUUID());
     this.current = turn;
+    // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
+    void turn.result.then(() => {
+      if (this.current === turn) this.current = undefined;
+    });
     this.interruptRequested = false;
     this.turnRunning = false;
     this.pendingStop = undefined;

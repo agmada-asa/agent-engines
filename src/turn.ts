@@ -18,7 +18,10 @@ export class TurnHandle implements Turn {
   readonly result: Promise<TurnResult>;
   private resolveId!: (id: string) => void;
   private resolveResult!: (result: TurnResult) => void;
-  private readonly queue: AgentEvent[] = [];
+  /** Events pushed since the iterator last took a batch, oldest first. */
+  private queue: AgentEvent[] = [];
+  /** The batch being read, newest first: its end can be taken without moving the rest, however far behind the reader is. */
+  private batch: AgentEvent[] = [];
   private waiting?: () => void;
   private finished = false;
   private iterated = false;
@@ -82,7 +85,11 @@ export class TurnHandle implements Turn {
     if (this.iterated) throw new Error("A turn's events can only be iterated once.");
     this.iterated = true;
     for (;;) {
-      const event = this.queue.shift();
+      if (!this.batch.length && this.queue.length) {
+        this.batch = this.queue.reverse();
+        this.queue = [];
+      }
+      const event = this.batch.pop();
       if (event) {
         yield event;
         continue;
@@ -129,6 +136,29 @@ export function parseOutput(text: string): unknown {
     }
   }
   return undefined;
+}
+
+/** Waits for `work` to settle, for at most `ms`. Never rejects. */
+export async function bounded(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  await Promise.race([work.then(() => undefined, () => undefined), limit]);
+  clearTimeout(timer);
+}
+
+/** Longest a closing engine waits for its runtime to hear about its threads, before stopping the runtime anyway. */
+const CLOSE_LIMIT_MS = 5_000;
+
+/**
+ * Closes an engine's threads together, for as long as an engine may take to close. Together, so that every
+ * running turn ends as interrupted before the runtime stops. The Codex client refuses to send more than 64
+ * requests at once, so past that some threads aren't told; the runtime is about to stop anyway.
+ */
+export function closeThreads(threads: Iterable<{ close(): Promise<void> }>): Promise<void> {
+  return bounded(Promise.allSettled([...threads].map((thread) => thread.close())), CLOSE_LIMIT_MS);
 }
 
 /** Delivers an event to thread listeners, isolating listener failures. */

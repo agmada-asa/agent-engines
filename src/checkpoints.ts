@@ -14,7 +14,7 @@
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AgentEngineError } from "./errors.ts";
@@ -23,13 +23,24 @@ import type { FileChange } from "./types.ts";
 /** Untracked files larger than this are left out of a snapshot, as Codex did. */
 const MAX_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024;
 
-/** Runs git in `cwd`; rejects with its stderr. Paths are literal, so a file named `[id].tsx` is not a glob. */
-function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
+/**
+ * Settings for git commands on a private index. A copy of a split index would have git write new shared
+ * parts into the repository's own git folder, and expire old ones there, including the one its own index
+ * needs. `core.ignoreStat` would mark every entry written as one whose changes git overlooks.
+ */
+const PRIVATE_INDEX = ["-c", "core.splitIndex=false", "-c", "core.ignoreStat=false"];
+
+/** Runs git in `cwd`, giving it `input` to read; rejects with its stderr. `env` is given only for a private index. Paths are literal, so a file named `[id].tsx` is not a glob. */
+function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = process.env, input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile("git", env === process.env ? args : [...PRIVATE_INDEX, ...args], { cwd, env: { ...env, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(new AgentEngineError(`git ${args[0]} failed: ${String(stderr || error.message).trim()}`, { cause: error }));
       else resolve(stdout);
     });
+    if (input === undefined) return;
+    // Git can exit before it has read everything; its exit code says why.
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(input);
   });
 }
 
@@ -38,6 +49,40 @@ export async function gitRepository(cwd: string): Promise<{ top: string; gitDir:
   const output = await git(cwd, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]).catch(() => undefined);
   const [top, gitDir] = output?.trim().split("\n") ?? [];
   return top && gitDir ? { top, gitDir } : undefined;
+}
+
+/**
+ * Copies the repository's own index to `index`. It remembers the size and time of each file as last
+ * staged or checked out, so git doesn't read and hash the ones that haven't changed; from an empty
+ * index, every snapshot hashes the whole repository. False when it can't be copied.
+ */
+async function copyIndex(repository: { top: string; gitDir: string }, index: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const own = join(repository.gitDir, "index");
+  try {
+    // Git takes a file changed at or after the index's own time as possibly changed. The copy keeps that
+    // time, a little early so rounding can't make it late, or an edit just before it could be missed.
+    const { mtimeNs } = await stat(own, { bigint: true });
+    await copyFile(own, index);
+    const seconds = Number(mtimeNs / 1000n - 2n) / 1e6;
+    await utimes(index, seconds, seconds);
+    // Files the user flagged for git to overlook (a lower-case letter, or `S`) would be missing their changes here
+    // too. Git doesn't keep a true record of a flagged file's size and time either, so those entries are written
+    // again with neither flag nor record, and the files are read.
+    const flagged = (await git(repository.top, ["ls-files", "-v", "-s", "-z"], env)).split("\0").filter((entry) => /^[a-zS]/u.test(entry));
+    // A name that isn't UTF-8 is garbled by now, so writing it again would add a made-up file and leave the real one flagged.
+    if (flagged.some((entry) => entry.includes("\uFFFD"))) return false;
+    // A sparse checkout marks the files it leaves out the same way. Writing those again is safe only because
+    // `git add -u` leaves paths outside its patterns alone, rather than recording them as deleted.
+    if (flagged.length) await git(repository.top, ["update-index", "-z", "--index-info"], env, flagged.map((entry) => `${entry.slice(2)}\0`).join(""));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Runs `run` on `paths` a few hundred at a time, so they fit on a command line. */
+async function inBatches(paths: readonly string[], run: (batch: readonly string[]) => Promise<unknown>): Promise<void> {
+  for (let start = 0; start < paths.length; start += 500) await run(paths.slice(start, start + 500));
 }
 
 /**
@@ -51,16 +96,24 @@ export async function snapshotTree(cwd: string): Promise<string> {
   const index = join(tmpdir(), `agent-engines-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: index };
   try {
-    const head = await git(repository.top, ["rev-parse", "--verify", "-q", "HEAD"]).catch(() => "");
-    if (head.trim()) await git(repository.top, ["read-tree", "HEAD"], env);
+    const [head, copied] = await Promise.all([
+      git(repository.top, ["rev-parse", "--verify", "-q", "HEAD"]).catch(() => ""),
+      copyIndex(repository, index, env),
+    ]);
+    // Drops what is staged but not committed, keeping what git knows of every file that matches HEAD.
+    const seeded = copied && head.trim() && await git(repository.top, ["read-tree", "--reset", "HEAD"], env).then(() => true, () => false);
+    if (!seeded) {
+      await rm(index, { force: true });
+      if (head.trim()) await git(repository.top, ["read-tree", "HEAD"], env);
+    }
     await git(repository.top, ["add", "-u"], env);
     const untracked = (await git(repository.top, ["ls-files", "--others", "--exclude-standard", "-z"], env)).split("\0").filter(Boolean);
     const small: string[] = [];
-    for (const path of untracked) {
-      const size = await stat(join(repository.top, path)).then((entry) => entry.size, () => Infinity);
-      if (size <= MAX_SNAPSHOT_FILE_BYTES) small.push(path);
-    }
-    for (let start = 0; start < small.length; start += 500) await git(repository.top, ["add", "--", ...small.slice(start, start + 500)], env);
+    await inBatches(untracked, async (paths) => {
+      const sizes = await Promise.all(paths.map((path) => stat(join(repository.top, path)).then((entry) => entry.size, () => Infinity)));
+      small.push(...paths.filter((_path, index) => sizes[index]! <= MAX_SNAPSHOT_FILE_BYTES));
+    });
+    await inBatches(small, (paths) => git(repository.top, ["add", "--", ...paths], env));
     return (await git(repository.top, ["write-tree"], env)).trim();
   } finally {
     await rm(index, { force: true });
