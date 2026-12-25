@@ -434,6 +434,8 @@ export class CodexEngine implements Engine {
   readonly provider = "codex" as const;
   private client?: Promise<CodexClient>;
   private readonly threads = new Set<CodexThread>();
+  /** The last rewind asked for on each thread, until it ends. */
+  private readonly rewinds = new Map<string, Promise<unknown>>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly logins = new Map<string, (outcome: { success: boolean; error?: string }) => void>();
   private verified?: Promise<void>;
@@ -716,6 +718,20 @@ export class CodexEngine implements Engine {
     this.logins.clear();
   }
 
+  /**
+   * @internal Runs a thread's rewinds one after another, whichever handle on it asked. Two at once would
+   * each undo the edits of turns they both drop, and the second undo can hit the same text elsewhere.
+   */
+  rewindInTurn<T>(threadId: string, rewind: () => Promise<T>): Promise<T> {
+    const mine = (this.rewinds.get(threadId) ?? Promise.resolve()).then(rewind, rewind);
+    this.rewinds.set(threadId, mine);
+    const ended = () => {
+      if (this.rewinds.get(threadId) === mine) this.rewinds.delete(threadId);
+    };
+    mine.then(ended, ended);
+    return mine;
+  }
+
   /** @internal Forgets a closed thread. */
   forget(thread: CodexThread): void {
     this.threads.delete(thread);
@@ -878,8 +894,8 @@ const SMALLER_HISTORY_PAGES = [10, 1] as const;
 const DEFAULT_HISTORY_PAGE = 25;
 
 /**
- * Every turn of a thread with its items, oldest first; with `backTo`, newest first and no further back
- * than that turn. `itemsView: "notLoaded"` gives the turns without their entries, which on a long thread
+ * Every turn of a thread with its items, oldest first; with `newest`, newest first and back to that turn,
+ * which should be `count` turns from the end. `itemsView: "notLoaded"` gives the turns without their entries, which on a long thread
  * is kilobytes rather than megabytes. Codex sends a page as one message, so a page over the client's
  * limit is asked for again with fewer turns, and pages grow again once smaller ones have fitted for a
  * while. Rejects with `CodexResponseTooLargeError` when a single turn is over the limit, and when the
@@ -888,10 +904,13 @@ const DEFAULT_HISTORY_PAGE = 25;
 async function threadTurns(
   client: CodexClient,
   threadId: string,
-  options: { itemsView?: "full" | "notLoaded"; backTo?: string; limit?: number } = {},
+  options: { itemsView?: "full" | "notLoaded"; newest?: { backTo: string; count: number } } = {},
 ): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
-  let limit = options.limit;
+  const { newest } = options;
+  /** Turns in the largest page to ask for; undefined leaves it to Codex. */
+  const most = newest ? SMALLER_HISTORY_PAGES[0] : undefined;
+  let limit: number | undefined = most;
   /** Pages that must fit before a bigger one is tried. Each page that doesn't fit doubles it, so few are asked for in vain. */
   let patience = 1;
   let fitted = 0;
@@ -899,17 +918,19 @@ async function threadTurns(
   /** Cursors already followed, so a repeated one ends the read rather than looping. */
   const followed = new Set<string>();
   for (;;) {
+    // No turn past the one looked for is asked for, unless a new turn has moved it further from the end.
+    const asked = newest && limit ? Math.min(limit, Math.max(1, newest.count - turns.length)) : limit;
     let response: ThreadTurnsListResponse;
     try {
       response = await client.request<ThreadTurnsListResponse>("thread/turns/list", {
         threadId,
-        sortDirection: options.backTo ? "desc" : "asc",
+        sortDirection: newest ? "desc" : "asc",
         itemsView: options.itemsView ?? "full",
-        ...(limit ? { limit } : {}),
+        ...(asked ? { limit: asked } : {}),
         ...(cursor ? { cursor } : {}),
       });
     } catch (error) {
-      const smaller = error instanceof CodexResponseTooLargeError ? SMALLER_HISTORY_PAGES.find((size) => limit === undefined || size < limit) : undefined;
+      const smaller = error instanceof CodexResponseTooLargeError ? SMALLER_HISTORY_PAGES.find((size) => asked === undefined || size < asked) : undefined;
       if (smaller === undefined) throw error;
       limit = smaller;
       patience *= 2;
@@ -917,9 +938,9 @@ async function threadTurns(
       continue;
     }
     fitted += 1;
-    if (limit !== undefined && limit !== options.limit && fitted >= patience) {
+    if (limit !== undefined && limit !== most && fitted >= patience) {
       // Codex can read a thread's whole session file for each page, so a long history shouldn't stay on tiny ones.
-      limit = limit * 2 < (options.limit ?? DEFAULT_HISTORY_PAGE) ? limit * 2 : options.limit;
+      limit = limit * 2 < (most ?? DEFAULT_HISTORY_PAGE) ? limit * 2 : most;
       fitted = 0;
     }
     for (const turn of response.data) {
@@ -929,13 +950,13 @@ async function threadTurns(
         entries: turn.items.flatMap((item) => transcriptEntries(item as Record<string, any>)),
         ...(typeof turn.startedAt === "number" ? { startedAt: new Date(turn.startedAt * 1000) } : {}),
       });
-      if (options.backTo === turn.id) return turns;
+      if (newest?.backTo === turn.id) return turns;
     }
     cursor = response.nextCursor;
     if (!cursor || followed.has(cursor)) break;
     followed.add(cursor);
   }
-  if (options.backTo) throw new AgentEngineError(`Turn ${options.backTo} is no longer on this thread.`);
+  if (newest) throw new AgentEngineError(`Turn ${newest.backTo} is no longer on this thread.`);
   return turns;
 }
 
@@ -1244,7 +1265,15 @@ class CodexThread implements Thread {
    * undoing the edits Codex recorded in the dropped turns, newest first.
    */
   async rewind(beforeTurnId: string, options: { files?: boolean } = {}): Promise<RewindResult> {
+    this.refuseWhileRunning();
+    return this.engine.rewindInTurn(this.id, () => this.rewindNow(beforeTurnId, options));
+  }
+
+  private refuseWhileRunning(): void {
     if (this.activeTurn) throw new AgentEngineError("A turn is running; rewind after it ends.");
+  }
+
+  private async rewindNow(beforeTurnId: string, options: { files?: boolean }): Promise<RewindResult> {
     const client = await this.ready();
     // Only the turns' IDs are needed here, not everything they did.
     const turns = await threadTurns(client, this.id, { itemsView: "notLoaded" });
@@ -1256,9 +1285,11 @@ class CodexThread implements Thread {
       const store = await this.checkpointStore();
       const tree = store?.get(beforeTurnId);
       if (tree) {
+        this.refuseWhileRunning();
         files = { ...(await restoreTree(this.options.cwd, tree)), method: "checkpoint" };
       } else {
-        const newestFirst = await threadTurns(client, this.id, { backTo: beforeTurnId, limit: Math.min(dropped.length, 10) });
+        const newestFirst = await threadTurns(client, this.id, { newest: { backTo: beforeTurnId, count: dropped.length } });
+        this.refuseWhileRunning();
         const changes = newestFirst.flatMap((turn) =>
           [...turn.entries].reverse().flatMap((entry) => (entry.kind === "files" ? [...entry.changes].reverse() : [])));
         const reversed = await reverseChanges(changes);
