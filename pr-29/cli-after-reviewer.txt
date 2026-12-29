@@ -1,0 +1,8 @@
+access: ask                                    thread/start  sent user         Codex uses user (on-request, workspaceWrite)
+access: accept-edits                           thread/start  sent user         Codex uses user (on-request, workspaceWrite)
+access: auto                                   thread/start  sent auto_review  Codex uses auto_review (on-request, workspaceWrite)
+access: full                                   thread/start  sent undefined    Codex uses user (never, dangerFullAccess)
+access: read-only                              thread/start  sent undefined    Codex uses user (never, readOnly)
+no access level                                thread/start  sent undefined    Codex uses user (on-request, readOnly)
+access: ask, approvalsReviewer: auto_review    thread/start  sent auto_review  Codex uses auto_review (on-request, workspaceWrite)
+access: ask, networkAccess: true               thread/start  sent user         Codex uses user (on-request, workspaceWrite)

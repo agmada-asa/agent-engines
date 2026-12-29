@@ -1,0 +1,7 @@
+ask, deny                          asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+ask, allow                         asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+ask, after resume, deny            asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+ask, fork, deny                    asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+accept-edits, deny                 asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+auto                               asked the app: 0  Codex's own reviewer: 1  app had no say, command RAN  (turn completed)
+auto, then a turn at ask, deny     asked the app: 1  Codex's own reviewer: 0  app said deny, command did not run  (turn completed)

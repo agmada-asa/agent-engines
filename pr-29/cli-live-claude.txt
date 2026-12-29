@@ -1,0 +1,13 @@
+Live Claude turns on Claude Agent SDK 0.3.358 (AGENT_ENGINES_LIVE=1, test/live/claude.test.ts, one test per process)
+✔ Claude: turn, steer, interrupt, compact, resume, delete (17639.718458ms)
+✔ Claude: AskUserQuestion surfaces as a request even with full access (5379.656625ms)
+✔ Claude: a subagent's real model is confirmed from its own messages (2541.9865ms)
+✔ Claude: a stdio MCP server delivered over stdin starts with its env (5912.441041ms)
+✔ Claude: plan mode, structured output, history, rename, fork, rewind with files, handoff, review (17808.326375ms)
+
+The plan mode test failed once before this pass: the model had made its file with Bash, which Claude checkpoints do not cover.
+File rewind by tool, old and new:
+0.14.0, SDK 0.3.332 | Write | removed on rewind
+0.14.0, SDK 0.3.332 | Bash  | still there
+0.14.1, SDK 0.3.358 | Write | removed on rewind
+0.14.1, SDK 0.3.358 | Bash  | still there
