@@ -43,6 +43,8 @@ What `startThread`, `resumeThread` and `forkThread` take, and what each option b
 
 `capabilities().access` lists the levels a runtime has a native setting for.
 
+On Codex, `ask` and `accept-edits` always send approvals to your app, even when the person's Codex config names Codex's own reviewer. `codex.approvalsReviewer` overrides that. If you set `codex.approvalPolicy` and `codex.sandbox` without an `access` level, set `approvalsReviewer: "user"` too: since 0.180, Codex reviews approvals itself in a workspace sandbox unless told otherwise.
+
 ## Runtime-specific options
 
 Anything specific to one runtime goes in `codex: {…}` or `claude: {…}`.

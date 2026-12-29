@@ -343,10 +343,31 @@ test("compact runs as its own turn and reports compaction", async () => {
   await engine.close();
 });
 
+test("ask and accept-edits name the host as the reviewer on start, resume and fork, unless the host picks another", async () => {
+  // Codex 0.180+ reviews approvals itself in a workspace sandbox when no reviewer is sent.
+  const { spawn, children } = fakeSpawner(handlers({ "thread/fork": () => ({ thread: { id: "fork-1" }, model: "gpt-6-luna" }) }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  for (const access of ["ask", "accept-edits"] as const) {
+    await engine.startThread({ cwd: "/tmp", access });
+    await engine.resumeThread("thread-1", { cwd: "/tmp", access });
+    await engine.forkThread("thread-1", { cwd: "/tmp", access });
+  }
+  const reviewers = (method: string) => children[0].requests(method).map((params) => params.approvalsReviewer);
+  assert.deepEqual(reviewers("thread/start"), ["user", "user"]);
+  assert.deepEqual(reviewers("thread/resume"), ["user", "user"]);
+  assert.deepEqual(reviewers("thread/fork"), ["user", "user"]);
+
+  await engine.startThread({ cwd: "/tmp", access: "auto" });
+  await engine.startThread({ cwd: "/tmp", access: "ask", codex: { approvalsReviewer: "auto_review" } });
+  await engine.startThread({ cwd: "/tmp" });
+  assert.deepEqual(reviewers("thread/start").slice(2), ["auto_review", "auto_review", undefined]);
+  await engine.close();
+});
+
 test("approval and question requests surface as events and answer the server", async () => {
   const { spawn, children } = fakeSpawner(handlers());
   const engine = new CodexEngine({ spawnProcess: spawn });
-  const thread = await engine.startThread({ cwd: "/tmp", access: "ask", codex: { approvalsReviewer: "user" } });
+  const thread = await engine.startThread({ cwd: "/tmp", access: "ask" });
   assert.equal(children[0].requests("thread/start")[0].approvalPolicy, "on-request");
   assert.equal(children[0].requests("thread/start")[0].approvalsReviewer, "user");
   const turn = thread.run("Do it");

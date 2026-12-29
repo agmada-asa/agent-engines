@@ -246,7 +246,8 @@ function threadAccess(access: Access | undefined): Pick<ThreadStartParams, "appr
       return { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "auto_review" };
     case "accept-edits":
     case "ask":
-      return { approvalPolicy: "on-request", sandbox: "workspace-write" };
+      // Named, not left out: with no reviewer set, Codex 0.180+ picks its own for a workspace sandbox.
+      return { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" };
     case "read-only":
       return { approvalPolicy: "never", sandbox: "read-only" };
     default:

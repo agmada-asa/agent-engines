@@ -711,8 +711,12 @@ export interface CodexThreadOptions {
    */
   listMcpTools?: boolean;
   /**
-   * Who answers approval requests. Set `user` to keep them coming to the host
-   * even when the operator's config routes them to Codex's own reviewer.
+   * Who answers approval requests: the host (`user`) or Codex's own reviewer.
+   * Overrides the access level, which sends `user` for `ask` and `accept-edits`
+   * and `auto_review` for `auto`, whatever the operator's config says. With no
+   * access level, set `user` if approvals must reach the host: otherwise the
+   * operator's config decides, and Codex 0.180+ defaults to its own reviewer
+   * for a workspace sandbox.
    */
   approvalsReviewer?: "user" | "auto_review" | "guardian_subagent";
   /** Replaces Codex's base instructions entirely. */
