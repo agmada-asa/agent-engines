@@ -96,6 +96,19 @@ test("rewind restores files at the prompt, then resumes the session from just be
   await engine.close();
 });
 
+test("a rewind that left files alone because a backup failed says how many", async () => {
+  const { sdk } = fakeClaudeSdk({ sessionMessages: storedSession(), rewind: { canRewind: true, filesChanged: ["/tmp/a.ts"], skippedForFailedBackup: 2 } });
+  const engine = new ClaudeEngine({ sdk });
+  const thread = await engine.resumeThread("s1", { cwd: "/tmp", fileCheckpoints: true });
+  const notices: string[] = [];
+  thread.subscribe((event) => {
+    if (event.type === "notice" && event.kind === "warning") notices.push(event.message);
+  });
+  assert.deepEqual((await thread.rewind("turn-b", { files: true })).files?.paths, ["/tmp/a.ts"]);
+  assert.deepEqual(notices, ["Claude left 2 files as they were in the rewind, because a backup had failed."]);
+  await engine.close();
+});
+
 test("rewinding several turns leaves the dropped range unchecked; the first turn cannot be rewound", async () => {
   const { sdk, queries } = fakeClaudeSdk({ sessionMessages: storedSession() });
   const engine = new ClaudeEngine({ sdk });

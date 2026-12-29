@@ -695,6 +695,19 @@ test("MCP servers go over stdin with the bundled Claude Code and on the command 
   await opted.close();
 });
 
+test("Claude Code keeps a finished turn's reply when auto mode couldn't check an action, and reads settings any version can", async () => {
+  const { sdk, queries } = fakeClaudeSdk();
+  const engine = new ClaudeEngine({ sdk });
+  await engine.startThread({ cwd: "/tmp", access: "auto", fastMode: true });
+  await engine.startThread({ cwd: "/tmp", env: { CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "0" }, claude: { extra: { settingsDelivery: "initialize" } } });
+  const [plain, chosen] = queries.map((query) => query.options);
+  assert.equal(plain.env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, "1");
+  assert.equal(plain.settingsDelivery, "argv");
+  assert.equal(chosen.env.CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR, "0", "the host's own value wins");
+  assert.equal(chosen.settingsDelivery, "initialize");
+  await engine.close();
+});
+
 test("interruptTurn stops the active turn by ID and ignores any other", async () => {
   const { sdk, queries } = fakeClaudeSdk({
     onInterrupt: (query) => query.emit({ type: "result", subtype: "error_during_execution", is_error: true, errors: [], modelUsage: {} }),
