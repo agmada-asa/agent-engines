@@ -710,7 +710,12 @@ export class ClaudeEngine implements Engine {
 
   /** @internal The child environment: base plus thread extras, minus API keys when required. */
   environment(extra: Record<string, string> = {}): Record<string, string> {
-    const env: Record<string, string> = { CLAUDE_AGENT_SDK_CLIENT_APP: "agent-engines" };
+    const env: Record<string, string> = {
+      CLAUDE_AGENT_SDK_CLIENT_APP: "agent-engines",
+      // Since 2.1.337 a finished `auto` turn is marked as an error, its reply in the error's place, when auto
+      // mode's check wasn't available for one action. That action was refused and reported as a notice already.
+      CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1",
+    };
     for (const [key, value] of Object.entries({ ...(this.options.env ?? process.env), ...extra })) {
       if (value !== undefined) env[key] = value;
     }
@@ -1025,6 +1030,14 @@ class ClaudeThread implements Thread {
         ...(result.insertions !== undefined ? { insertions: result.insertions } : {}),
         ...(result.deletions !== undefined ? { deletions: result.deletions } : {}),
       };
+      // Claude gives only a count, so these can't be listed in `files.skipped`.
+      const left = result.skippedForFailedBackup ?? 0;
+      if (left > 0) {
+        this.dispatch({
+          threadId: this.id, turnId: "", type: "notice", kind: "warning",
+          message: `Claude left ${left === 1 ? "1 file as it was" : `${left} files as they were`} in the rewind, because a backup had failed.`,
+        });
+      }
     }
     // Claude checks the dropped range is one turn when told which; with several it is left unchecked.
     this.resumeAt = { at: anchor, ...(later.length === 1 ? { dropsTurn: beforeTurnId } : {}) };
@@ -1462,6 +1475,8 @@ class ClaudeThread implements Thread {
       ...(access === "full" || permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
       ...(options.mcpServers ? { mcpServers: claudeMcpServers(options.mcpServers) } : {}),
       ...(Object.keys(settings).length ? { settings } : {}),
+      // Named because the SDK's default will change to one that Claude Code before 2.1.327 can't start with.
+      settingsDelivery: "argv",
       ...(claude.settingSources ? { settingSources: claude.settingSources } : {}),
       ...(claude.tools ? { tools: claude.tools } : {}),
       ...(claude.allowedTools ? { allowedTools: claude.allowedTools } : {}),
