@@ -13,7 +13,7 @@ ACP's answers depend on the agent, because they come from its `initialize` reply
 | Steer, compact | Yes | Yes | No |
 | What became of a steer | Yes | Yes | No |
 | How far Stop reaches | `turn`, `work`, `all` | `turn`, `work`, `all` | `work` |
-| Work a close would lose (`pendingWork()`) | Yes | Yes, schedules included | No |
+| Work still going on a thread (`pendingWork()`) | Yes | Yes, schedules included | No |
 | Fork | Yes, through any turn | Yes, through any turn | Whole session, if the agent offers it |
 | Rewind | Conversation and files | Conversation, and files with `fileCheckpoints` | No |
 | List and read threads | Yes | Yes | If the agent can list and load sessions |

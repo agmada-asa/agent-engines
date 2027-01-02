@@ -318,6 +318,56 @@ test("a process that no longer answers is replaced even with another thread busy
   await engine.close();
 });
 
+test("an idle thread's background command keeps the process, however long the others take to check, and a stuck thread doesn't", async () => {
+  let asking = 0;
+  let most = 0;
+  const { engine, children } = rig({
+    "turn/interrupt": () => ({}),
+    "thread/backgroundTerminals/list": (params, fake) => {
+      const { id } = fake.received.findLast(({ method }) => method === "thread/backgroundTerminals/list");
+      most = Math.max(most, ++asking);
+      setTimeout(() => {
+        asking -= 1;
+        fake.raw(`${JSON.stringify({ id, result: { data: params.threadId === "t80" ? [terminal("p-dev", "cmd")] : [], nextCursor: null } })}\n`);
+      }, 1);
+      return NO_REPLY;
+    },
+  });
+  // More threads than the connection takes requests at once.
+  const threads = [];
+  for (let index = 0; index < 80; index++) threads.push(await engine.startThread({ cwd: CWD }));
+  const [first, second] = threads as [Thread, Thread];
+  const stop = async (thread: Thread) => {
+    const turn = thread.run("Start");
+    await turn.id;
+    await turn.interrupt({ forceAfterMs: 5, scope: "turn" });
+    return (await turn.result).threadState;
+  };
+  assert.equal(await stop(first), "broken", "another thread has a command running");
+  assert.equal(most, 1);
+  await threads[79]!.close();
+  assert.equal(await stop(second), "reusable", "only a stuck thread is left, which a new process puts right");
+  assert.equal(children[0]!.exited, true);
+  assert.equal(first.activeTurn, undefined);
+  await engine.close();
+});
+
+test("steers reach Codex in the order they were sent, though one that names a skill takes longer", async () => {
+  const { engine, server } = rig({
+    "skills/list": (_params, fake) => {
+      const id = fake.received.at(-1).id;
+      setTimeout(() => fake.raw(`${JSON.stringify({ id, result: { data: [] } })}\n`), 20);
+      return NO_REPLY;
+    },
+  });
+  const thread = await engine.startThread({ cwd: CWD });
+  const turn = thread.run("Start");
+  await turn.id;
+  await Promise.all([turn.steer("First, about $PATH"), turn.steer("Second")]);
+  assert.deepEqual(server().requests("turn/steer").map(({ input }) => input[0].text), ["First, about $PATH", "Second"]);
+  await engine.close();
+});
+
 test("a turn stopped by force before Codex gave its ID is asked to stop once the ID is known", async () => {
   let answer!: () => void;
   const { engine, server } = rig({
@@ -493,6 +543,15 @@ test("a turn left open after Codex calls the thread idle ends by itself, and one
   context.mock.timers.tick(5_000);
   const result = await turn.result;
   assert.deepEqual([result.status, result.text], ["completed", "Done"]);
+
+  // One that ended in the meantime isn't asked about.
+  const next = thread.run("Again");
+  const id = await next.id;
+  status("idle");
+  end(server(), "t1", id);
+  await next.result;
+  context.mock.timers.tick(5_000);
+  assert.equal(server().requests("thread/turns/list").length, 1);
   await engine.close();
 });
 
@@ -540,8 +599,8 @@ test("tasks() and pendingWork() have the thread's and its subagents' commands, r
   ]);
   await start(thread);
   assert.deepEqual((await thread.pendingWork()).map(({ id, kind, lostOnClose }) => [id, kind, lostOnClose]), [
-    ["turn-1", "turn", true], ["p-now", "shell", true], ["p-old", "shell", true], ["p-child", "shell", true], ["p-idle", "shell", true],
-    ["child-1", "subagent", true], ["goal", "goal", false],
+    ["turn-1", "turn", true], ["p-now", "shell", false], ["p-old", "shell", false], ["p-child", "shell", false], ["p-idle", "shell", false],
+    ["child-1", "subagent", false], ["goal", "goal", false],
   ]);
   await engine.close();
 });
@@ -602,8 +661,8 @@ test("planChange says what each option takes, and the costliest decides", async 
   for (const [change, how, because] of cases) {
     const plan = await thread.planChange({ ...OPENED, ...change });
     assert.deepEqual([plan.how, plan.because], [how, because], JSON.stringify(change));
-    // Only reopening loses work, and only what closing would lose: the goal stays.
-    assert.deepEqual(plan.blockedBy.map(({ id }) => id), how === "reopen" ? ["p-now", "p-old", "p-child", "p-idle", "child-1"] : []);
+    // Only reopening ends work, and only the thread's own commands: its subagents carry on with theirs, and the goal stays.
+    assert.deepEqual(plan.blockedBy.map(({ id }) => id), how === "reopen" ? ["p-now", "p-old"] : []);
   }
   await engine.close();
 });
@@ -683,10 +742,14 @@ test("an engine closed while it waits for an old process to go doesn't start ano
   const turn = thread.run("Hi");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(children.length, 1, "the thread is still held by the first");
-  await engine.close();
+  let closed = false;
+  const closing = engine.close().then(() => (closed = true));
   assert.equal((await turn.result).status, "interrupted");
+  await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(children.length, 1);
+  assert.equal(closed, false, "once the engine has closed, another can open its threads");
   children[0]!.exit();
+  await closing;
 });
 
 test("a scope Codex can't do is refused when the thread opens", async () => {

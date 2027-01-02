@@ -29,7 +29,7 @@ Runtimes can move a request to a different model, so there are three checks:
 
 ## Effort
 
-`effort` is a string, and the levels vary by model, so check the model's `efforts`.
+`effort` is a string, and the levels vary by model, so check the model's `efforts`. When a turn moves a Claude thread to a model that doesn't list the thread's effort, Claude Code uses the nearest lower level the model has.
 
 On ACP agents it sets the session's `thought_level` option, and a level the agent doesn't offer throws an error.
 

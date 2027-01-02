@@ -749,6 +749,8 @@ export class CodexEngine implements Engine {
     this.client = undefined;
     for (const resolve of this.logins.values()) resolve({ success: false, error: "The engine closed." });
     this.logins.clear();
+    // Until the app-server is gone it holds its threads, and another engine couldn't open them.
+    await this.leaving;
   }
 
   /**
@@ -831,7 +833,12 @@ export class CodexEngine implements Engine {
    */
   async neededBeyond(thread: CodexThread, client: CodexClient): Promise<boolean> {
     const others = [...this.threads].filter((other) => other !== thread);
-    const busy = async () => this.openings > 0 || (await Promise.all(others.map((other) => other.busy()))).some(Boolean);
+    const busy = async () => {
+      if (this.openings > 0 || others.some((other) => other.activeTurn)) return true;
+      // One at a time: an app can have hundreds of threads open, and one yes is enough.
+      for (const other of others) if (await other.hasWork()) return true;
+      return false;
+    };
     const answers = client.request("thread/loaded/list", {}, { keepOpen: () => true }).then(() => true, (error: unknown) => error instanceof CodexRpcError);
     return keepsProcess(busy(), answers);
   }
@@ -943,7 +950,7 @@ export class CodexEngine implements Engine {
  * them. Empty when the runtime cannot say, so callers fall back to what they saw.
  */
 async function descendantThreadIds(client: CodexClient, threadId: string): Promise<string[]> {
-  const threads = [...await subagentThreads(client, threadId), ...await subagentThreads(client, threadId, true)];
+  const threads = [...await subagentThreads(client, threadId), ...await subagentThreads(client, threadId, { archived: true })];
   return [...new Set(threads.map((thread) => thread.id))];
 }
 
@@ -1565,12 +1572,23 @@ class CodexThread implements Thread {
   }
 
   async pendingWork(): Promise<PendingWork[]> {
+    return (await this.stillGoing()).pending;
+  }
+
+  /**
+   * `pendingWork()`, and the part of it that reopening the thread with other options ends. Commands and
+   * subagents belong to the app-server, so they carry on without the thread. But Codex loads a thread again
+   * to give it other options, and that ends the commands the thread itself had running.
+   */
+  private async stillGoing(): Promise<{ pending: PendingWork[]; endedByReopening: PendingWork[] }> {
     const pending: PendingWork[] = [];
+    const endedByReopening: PendingWork[] = [];
     if (this.activeTurn) pending.push({ id: this.current?.turnId ?? "", kind: "turn", description: "The running turn", lostOnClose: true });
     else if (this.stuck) pending.push({ id: this.stuck.turnId ?? "", kind: "turn", description: "A turn Codex hasn't let go of since it was stopped by force", lostOnClose: true });
+    endedByReopening.push(...pending);
     const { loadedOn: client } = this;
     // A thread that isn't loaded has nothing running, and looking would start Codex.
-    if (!client || client.isClosed) return pending;
+    if (!client || client.isClosed) return { pending, endedByReopening };
     try {
       const [{ subagents, terminals }, goal] = await Promise.all([
         runningWork(client, this.normalizer),
@@ -1580,21 +1598,27 @@ class CodexThread implements Thread {
           throw error;
         }),
       ]);
-      pending.push(
-        ...terminals.map((terminal) => ({ id: terminal.processId, kind: "shell", description: terminal.command, lostOnClose: true })),
-        ...subagents.map(({ id, description }) => ({ id, kind: "subagent", description, lostOnClose: true })),
-      );
+      for (const terminal of terminals) {
+        const shell: PendingWork = { id: terminal.processId, kind: "shell", description: terminal.command, lostOnClose: false };
+        pending.push(shell);
+        if (terminal.threadId === this.id) endedByReopening.push(shell);
+      }
+      pending.push(...subagents.map(({ id, description }) => ({ id, kind: "subagent", description, lostOnClose: false })));
       const current = codexGoal(goal as unknown as Record<string, unknown> | undefined);
       if (current?.status === "active") pending.push({ id: "goal", kind: "goal", description: current.objective, lostOnClose: false });
     } catch (error) {
       if (!isUnloaded(error)) throw error;
     }
-    return pending;
+    return { pending, endedByReopening };
   }
 
-  /** @internal Whether ending the app-server would cost this thread something. One that can't say counts as busy. */
-  async busy(): Promise<boolean> {
-    return this.activeTurn !== undefined || (await this.pendingWork().catch(() => undefined))?.some((work) => work.lostOnClose) !== false;
+  /**
+   * @internal Whether ending the app-server would stop something of this thread's: all but a goal, which is
+   * saved. One that can't say counts as having work. One that's stuck doesn't: a new app-server is its cure.
+   */
+  async hasWork(): Promise<boolean> {
+    if (this.stuck) return false;
+    return (await this.pendingWork().catch(() => undefined))?.some(({ kind }) => kind !== "goal") !== false;
   }
 
   async planChange(options: ThreadOptions): Promise<ChangePlan> {
@@ -1616,7 +1640,7 @@ class CodexThread implements Thread {
     if (codex.length) changes.push(["codex", codex.some((name) => AT_CREATION.has(name)) ? "new-thread" : "reopen"]);
     for (const name of changedOptions(this.openedWith, options, PLANNED_APART)) changes.push([name, "reopen"]);
     const plan = costliest(changes);
-    return { ...plan, blockedBy: plan.how === "reopen" ? (await this.pendingWork()).filter((work) => work.lostOnClose) : [] };
+    return { ...plan, blockedBy: plan.how === "reopen" ? (await this.stillGoing()).endedByReopening : [] };
   }
 
   async setMcpServers(_servers: ThreadOptions["mcpServers"]): Promise<McpChangeResult> {
@@ -1791,8 +1815,11 @@ class CodexThread implements Thread {
    */
   private async settle(turn: TurnHandle, unlessRunning = false): Promise<void> {
     const { turnId } = turn;
-    const newest = await this.loadedOn?.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView: "summary" })
-      .catch(() => undefined);
+    if (turn.done || this.current !== turn) return;
+    // Nobody asked for this, so an app-server that's slow to answer mustn't be ended for it.
+    const newest = await this.loadedOn?.request<ThreadTurnsListResponse>(
+      "thread/turns/list", { threadId: this.id, sortDirection: "desc", limit: 1, itemsView: "summary" }, { keepOpen: () => true },
+    ).catch(() => undefined);
     if (turn.done || this.current !== turn) return;
     const record = newest?.data.find((stored) => stored.id === turnId && stored.status !== "inProgress");
     if (!record && unlessRunning) return;
@@ -1834,8 +1861,14 @@ class CodexThread implements Thread {
   }
 
   private newTurn(): TurnHandle {
+    // Each steer waits for the one before, so they reach Codex in the order the app sent them.
+    let last: Promise<unknown> = Promise.resolve();
     const turn: TurnHandle = new TurnHandle(this.id, {
-      steer: (input) => this.steer(turn, input),
+      steer: (input) => {
+        const steer = last.then(() => this.steer(turn, input));
+        last = steer.catch(() => undefined);
+        return steer;
+      },
       interrupt: (options) => this.interrupt(turn, options),
     });
     this.current = turn;
@@ -1848,7 +1881,10 @@ class CodexThread implements Thread {
   /** Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all. */
   private releaseWhenDone(turn: TurnHandle): void {
     void turn.result.then(() => {
-      if (this.current === turn) this.current = undefined;
+      if (this.current === turn) {
+        this.current = undefined;
+        clearTimeout(this.idleTimer);
+      }
       if (this.tierReportedFor === turn) this.tierReportedFor = undefined;
       if (this.stopAsked === turn) this.stopAsked = undefined;
       if (this.forced?.turn === turn) this.forced = undefined;

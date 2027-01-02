@@ -157,16 +157,26 @@ export async function endWithin(turn: TurnHandle, asked: Promise<unknown>, force
 
 /**
  * Whether a process that won't stop a turn should be left running: only when it
- * still answers and another thread is busy on it. Silence counts as no.
+ * still answers and another thread is busy on it. Silence counts as no. When it
+ * answers but the busy check isn't done in time, the other threads get the
+ * benefit of the doubt.
  */
 export async function keepsProcess(busy: Promise<boolean>, answers: Promise<boolean>): Promise<boolean> {
-  let keep = false;
+  let free = false;
+  let answered = false;
+  const asked = [
+    busy.then((yes) => {
+      free = !yes;
+      if (free) throw new Error("no");
+    }),
+    answers.then((yes) => {
+      answered = yes;
+      if (!yes) throw new Error("no");
+    }),
+  ];
   // The first no settles it, without waiting for the other.
-  const yes = async (question: Promise<boolean>) => {
-    if (!await question) throw new Error("no");
-  };
-  await bounded(Promise.all([yes(busy), yes(answers)]).then(() => (keep = true)), PING_LIMIT_MS);
-  return keep;
+  await bounded(Promise.all(asked), PING_LIMIT_MS);
+  return answered && !free;
 }
 
 /** Waits for a process that was ended to be gone, so its replacement can open what it held. */

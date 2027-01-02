@@ -6,6 +6,9 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { ClaudeEngine, type ClaudeEngineOptions } from "../src/claude/engine.ts";
 import { AgentEngineError, RuntimeConnectionError, SteerRejectedError, UnsupportedFeatureError } from "../src/errors.ts";
@@ -245,6 +248,19 @@ test("an app can force a Stop that's still waiting, and a turn stopped with no t
   await engine.close();
 });
 
+test("with Infinity, an error Claude gives for the Stop is thrown, and the turn goes on and can still be steered", async () => {
+  const { thread, engine, query, working } = await open({ onInterrupt: () => { throw new Error("cannot interrupt now"); } });
+  const turn = thread.run("Start");
+  await working();
+  query().emit({ type: "system", subtype: "task_started", task_id: "shell-1", task_type: "local_bash", description: "npm run dev" });
+  await assert.rejects(turn.interrupt({ forceAfterMs: Infinity, scope: "all" }), /cannot interrupt now/u);
+  const steer = await turn.steer("Carry on");
+  receipt(query(), steer.id, "started");
+  query().emit(result("Done"));
+  assert.deepEqual([(await turn.result).status, (await turn.result).text, await steer.outcome], ["completed", "Done", "read"]);
+  await engine.close();
+});
+
 test("a turn stopped before its prompt was sent ends at once, and the prompt is never sent", async () => {
   let answer!: (value: Record<string, unknown>) => void;
   const fake = fakeClaudeSdk({ usage: () => new Promise((resolve) => (answer = resolve)), onUser: (message, query) => starts(query, message.uuid) });
@@ -456,6 +472,35 @@ test("what planChange calls live keeps the process, and what it calls a restart 
     assert.ok(how === "restart" || how === "live");
   }
   await engine.close();
+});
+
+test("a thread moved to a model without its effort still opens again, with the effort left to Claude Code", async () => {
+  const some = [...models, { value: "tiny", displayName: "tiny", description: "", supportedEffortLevels: ["low"] }]
+    .map((model) => ({ ...model, resolvedModel: "claude-haiku-5-5" }));
+  const { thread, engine, queries } = await open({ models: some, onUser: (message, query) => (starts(query, message.uuid), query.emit(result("ok"))) }, { ...OPENED, effort: "high" });
+  assert.equal((await thread.run("Hi", { model: "tiny" }).result).status, "completed");
+  const restarted = await thread.run("Hi", { access: "full" }).result;
+  assert.deepEqual([restarted.status, restarted.error], ["completed", undefined]);
+  assert.deepEqual([queries.at(-1)!.options.model, queries.at(-1)!.options.effort], ["tiny", "high"]);
+  await thread.run("Hi", { model: "opus" }).result;
+  await thread.run("Hi", { access: "ask", outputSchema: { type: "object" } }).result;
+  assert.deepEqual([queries.length, queries.at(-1)!.options.model, queries.at(-1)!.options.effort], [3, "opus", "high"]);
+  await engine.close();
+  await assert.rejects(open({ models: some }, { model: "tiny", effort: "high" }), /does not offer tiny with high effort/u);
+});
+
+test("steers reach Claude in the order they were sent, though one with a file takes longer", async () => {
+  const { thread, engine, query, working } = await open();
+  const turn = thread.run("Start");
+  await working();
+  const folder = await mkdtemp(join(tmpdir(), "ae-steer-"));
+  const file = join(folder, "a.png");
+  await writeFile(file, Buffer.alloc(3_000_000));
+  const [first, second] = await Promise.all([turn.steer({ text: "First", images: [{ type: "path", path: file }] }), turn.steer("Second")]);
+  await until(() => query().inputs.length === 3);
+  assert.deepEqual(query().inputs.slice(1).map(({ uuid }) => uuid), [first.id, second.id]);
+  await engine.close();
+  await rm(folder, { recursive: true });
 });
 
 test("opening has a deadline, and the process that missed it is ended", async () => {

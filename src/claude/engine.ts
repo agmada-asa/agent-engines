@@ -1016,6 +1016,9 @@ class ClaudeThread implements Thread {
     const deadline = new OpenDeadline(this.options.openTimeoutMs, "Claude Code");
     const input = new InputQueue();
     const abortController = new AbortController();
+    // A turn can have moved a running process to a model without the thread's effort, and Claude Code then
+    // uses the nearest level below. It does here too, so the thread mustn't be refused for it.
+    const checkedEffort = this.offers(this.effort) ? this.effort : undefined;
     const options = this.sdkOptions(abortController);
     const query = this.sdk.query({ prompt: input, options });
     this.input = input;
@@ -1030,7 +1033,7 @@ class ClaudeThread implements Thread {
       if (state.reason === "unsupported-version") throw new RuntimeCompatibilityError(state.message);
       if (!state.ready) throw new RuntimeAuthError(state.message);
       this.catalogue = init.models ?? [];
-      this.checkModel();
+      this.checkModel(checkedEffort);
     } catch (error) {
       input.end();
       query.close();
@@ -1405,6 +1408,8 @@ class ClaudeThread implements Thread {
   /** A new current turn. One Claude starts for a steer it kept has that steer's ID. */
   private newTurn(id: string = randomUUID()): TurnHandle {
     const sending = new Set<Promise<void>>();
+    /** Stops still waiting for the turn to end. */
+    let stops = 0;
     const turn: TurnHandle = new TurnHandle(this.id, {
       steer: async (input) => {
         if (turn.done || this.current !== turn) throw new SteerRejectedError("The turn has ended; start a new one.");
@@ -1412,10 +1417,12 @@ class ClaudeThread implements Thread {
         // Its ID is the message's own, so Claude's receipts name it.
         const uuid = randomUUID();
         const steer = this.steers.begin(uuid, turn.turnId!);
+        const earlier = Promise.allSettled([...sending]);
         const sent = (async () => {
           const content = await claudeContent(input);
-          // Never ahead of the prompt it steers.
+          // Never ahead of the prompt it steers, or of a steer sent before it.
           await this.prompting;
+          await earlier;
           if (turn.done) throw new SteerRejectedError("The turn has ended; start a new one.");
           this.send(userMessage(content, { priority: "next", uuid }));
           this.steers.accept(uuid);
@@ -1459,7 +1466,20 @@ class ClaudeThread implements Thread {
           await settled;
         };
         if (!this.turnRunning) this.pendingStop = stop;
-        await endWithin(turn, stop(), forceAfterMs, () => this.forceEnd(turn, { status: "interrupted" }));
+        stops += 1;
+        try {
+          await endWithin(turn, stop(), forceAfterMs, () => this.forceEnd(turn, { status: "interrupted" }));
+        } catch (error) {
+          // Claude wouldn't stop it, and the app chose to wait: it runs on, and can be steered again.
+          if (stops === 1 && this.current === turn && !turn.done) {
+            this.interruptRequested = false;
+            this.pendingStop = undefined;
+            this.quietUntil = 0;
+          }
+          throw error;
+        } finally {
+          stops -= 1;
+        }
       },
     });
     turn.setId(id);
@@ -1874,15 +1894,18 @@ class ClaudeThread implements Thread {
   }
 
   /** Requires the model and effort to be in the catalogue, so a typo fails before the turn. */
-  private checkModel(): void {
-    const { model, effort } = this;
+  private checkModel(effort: string | undefined): void {
+    const { model } = this;
     if (!model || this.options.strictModel === false) return;
-    const row = this.modelRow();
-    if (!row) throw new RuntimeModelUnavailableError(`Claude does not offer ${model}.`);
-    if (effort && row.supportedEffortLevels && !row.supportedEffortLevels.includes(effort as never)) {
-      throw new RuntimeModelUnavailableError(`Claude does not offer ${model} with ${effort} effort.`);
-    }
+    if (!this.modelRow()) throw new RuntimeModelUnavailableError(`Claude does not offer ${model}.`);
+    if (!this.offers(effort)) throw new RuntimeModelUnavailableError(`Claude does not offer ${model} with ${effort} effort.`);
     this.expectModel();
+  }
+
+  /** False when the catalogue, as last read, says the thread's model doesn't have this effort. */
+  private offers(effort: string | undefined): boolean {
+    if (!effort || !this.model || this.options.strictModel === false) return true;
+    return this.modelRow()?.supportedEffortLevels?.includes(effort as never) !== false;
   }
 
   private modelRow() {

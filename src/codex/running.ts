@@ -27,12 +27,16 @@ interface RunningWork {
   terminals: Terminal[];
 }
 
-/** Every subagent thread spawned under `threadId`, at any depth, as Codex records them. Short or empty when it can't say. */
-export async function subagentThreads(client: CodexClient, threadId: string, archived = false): Promise<CodexThreadRecord[]> {
+/**
+ * Every subagent thread spawned under `threadId`, at any depth, as Codex records them. Short or empty when it
+ * can't say. `quick` reads only Codex's database, which has every loaded thread: otherwise Codex goes through
+ * its session files too, which takes seconds on a large store.
+ */
+export async function subagentThreads(client: CodexClient, threadId: string, { archived = false, quick = false } = {}): Promise<CodexThreadRecord[]> {
   const threads: CodexThreadRecord[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const params: ThreadListParams = { ancestorThreadId: threadId, archived, limit: 100, ...(cursor ? { cursor } : {}) };
+    const params: ThreadListParams = { ancestorThreadId: threadId, archived, limit: 100, ...(quick ? { useStateDbOnly: true } : {}), ...(cursor ? { cursor } : {}) };
     const response: ThreadListResponse | undefined = await client.request<ThreadListResponse>("thread/list", params).catch(() => undefined);
     if (!response) break;
     threads.push(...response.data);
@@ -58,7 +62,7 @@ async function terminals(client: CodexClient, threadId: string): Promise<Termina
 
 /** What is running around the normaliser's thread. Rejects when Codex can't list the thread's own terminals. */
 export async function runningWork(client: CodexClient, normalizer: CodexNormalizer): Promise<RunningWork> {
-  const [own, listed] = await Promise.all([terminals(client, normalizer.threadId), subagentThreads(client, normalizer.threadId)]);
+  const [own, listed] = await Promise.all([terminals(client, normalizer.threadId), subagentThreads(client, normalizer.threadId, { quick: true })]);
   const records = new Map(listed.map((thread) => [thread.id, thread]));
   // Codex's word comes first. One it hasn't listed yet was only just started.
   const unlisted = [...normalizer.runningSubagents.keys()].filter((id) => !records.has(id));

@@ -884,7 +884,10 @@ export interface PendingWork {
   description: string;
   /** For a `wakeup`: when it next runs, when the runtime says. */
   due?: Date;
-  /** Closing the thread loses it. False for what waits until the thread is next open: a goal, a repeating schedule. */
+  /**
+   * Closing the thread loses it. False for what waits until the thread is next open (a goal, a repeating
+   * schedule), and for Codex's commands and subagents, which carry on until the engine closes.
+   */
   lostOnClose: boolean;
 }
 
@@ -1057,9 +1060,9 @@ export interface Thread {
   /** Stops one of `tasks()`, or a subagent by its `subagentId`. Claude may start a turn to react to it. */
   stopTask(taskId: string): Promise<void>;
   /**
-   * Everything that closing the thread would cut off or hold up: a running turn,
-   * background tasks, subagents, scheduled wakeups and an active goal. Empty means
-   * closing is safe. No model call.
+   * Everything still going on the thread: a running turn, background tasks, subagents,
+   * scheduled wakeups and an active goal. `lostOnClose` says what closing would lose.
+   * Empty means closing is safe. No model call.
    */
   pendingWork(): Promise<PendingWork[]>;
   /**

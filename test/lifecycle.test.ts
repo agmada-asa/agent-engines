@@ -105,9 +105,12 @@ test("a process is kept only when it answers and another thread is busy on it", 
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const never = new Promise<boolean>(() => undefined);
   assert.deepEqual(await Promise.all([keepsProcess(no, never), keepsProcess(never, no)]), [false, false], "one no is enough");
-  const silent = keepsProcess(yes, new Promise(() => undefined));
+  const silent = [keepsProcess(yes, never), keepsProcess(never, never)];
+  const slow = keepsProcess(never, yes);
+  await yes;
   context.mock.timers.tick(2_000);
-  assert.equal(await silent, false);
+  assert.deepEqual(await Promise.all(silent), [false, false]);
+  assert.equal(await slow, true, "it answers, and may be busy");
 });
 
 test("an opening deadline passes once, can pause for a person, and starts again when asked", async (context) => {
