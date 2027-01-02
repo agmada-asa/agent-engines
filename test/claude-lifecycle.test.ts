@@ -495,6 +495,7 @@ test("planChange says what each option takes", async () => {
     [{ instructions: "Be long." }, "new-thread", ["instructions"]],
     [{ claude: { systemPrompt: "You are a release bot." }, env: {} }, "new-thread", ["claude"]],
     [{ claude: { extra: { systemPrompt: "You are a release bot." } } }, "new-thread", ["claude"]],
+    [{ claude: { extra: { agent: "reviewer" } } }, "new-thread", ["claude"]],
     [{ claude: { extra: { systemPrompt: { type: "custom", prompt: "You are a release bot.", snapshot: false } } } }, "reopen", ["claude"]],
     [{ env: { A: "2" }, mcpServers: {}, access: "full" }, "reopen", ["env", "mcpServers"]],
     [{ claude: { tools: [] }, limits: { maxTurns: 2 }, fallbackModels: ["opus"] }, "reopen", ["claude", "limits", "fallbackModels"]],
@@ -507,6 +508,22 @@ test("planChange says what each option takes", async () => {
     assert.deepEqual(plan.blockedBy.map(({ id }) => id), how === "restart" || how === "reopen" ? ["shell-1"] : []);
   }
   await engine.close();
+});
+
+test("planChange asks for a new thread only when the prompt Claude gets is another one", async () => {
+  const how = async (first: Partial<ThreadOptions>, next: Partial<ThreadOptions>) => {
+    const { thread, engine } = await open({}, first);
+    const plan = await thread.planChange({ cwd: CWD, ...next });
+    await engine.close();
+    return [plan.how, plan.because];
+  };
+  const bot = { systemPrompt: "You are a release bot." };
+  assert.deepEqual(await how({}, { instructions: "" }), ["none", []]);
+  assert.deepEqual(await how({ instructions: "" }, {}), ["none", []]);
+  assert.deepEqual(await how({ claude: bot, instructions: "A" }, { claude: bot, instructions: "B" }), ["none", []]);
+  assert.deepEqual(await how({ claude: bot }, { claude: { ...bot, tools: [] } }), ["reopen", ["claude"]]);
+  assert.deepEqual(await how({ claude: bot }, {}), ["new-thread", ["claude"]]);
+  assert.deepEqual(await how({ instructions: "A" }, {}), ["new-thread", ["instructions"]]);
 });
 
 test("what planChange calls live keeps the process, and what it calls a restart replaces it", async () => {

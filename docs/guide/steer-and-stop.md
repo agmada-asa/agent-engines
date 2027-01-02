@@ -110,15 +110,16 @@ if (how === "reopen" && !blockedBy.length) {
 | `model`, `effort`, `mode` | `live` | `live` | `live` when the agent offers the value, otherwise `refused` |
 | `access` | `live` | `live`, or `restart` for `full` and `read-only` | `live` |
 | `outputSchema` | `live` | `restart` | `refused` |
-| `instructions`, `claude.systemPrompt` | `new-thread` | `new-thread` | `refused` |
+| `instructions` | `new-thread` | `new-thread` | `refused` |
+| `claude.systemPrompt` | Ignored | `new-thread` | Ignored |
 | `mcpServers`, `additionalDirectories` | `reopen` | `reopen` | `reopen` if the agent takes them |
 | `cwd` | `new-thread` | `new-thread` | `new-thread` |
 
-Instructions stay with the thread on Codex and Claude. `resumeThread()` and `forkThread()` don't apply new ones, and can't tell that they differ. Claude Code records the system prompt with the first request and keeps it until the conversation is compacted, though on accounts where that isn't switched on yet, new ones do apply. To change the prompt of a saved Claude thread anyway, resume it with the whole prompt in `claude.extra`, which costs the prompt cache and Claude's earlier reasoning:
+Instructions stay with the thread on Codex and Claude. `resumeThread()` and `forkThread()` don't apply new ones, and can't tell that they differ. Claude Code records the system prompt with the first request and keeps it until the conversation is compacted, though on accounts where that isn't switched on yet, new ones do apply. To change the prompt of a saved Claude thread anyway, resume it with the whole prompt in `claude.extra`. That costs the prompt cache and Claude's earlier reasoning. Claude doesn't record this prompt, so pass it every time you resume the thread, or the first one comes back:
 
 ```ts
 const systemPrompt = { type: "preset", preset: "claude_code", append: "Be brief.", snapshot: false };
-thread = await engine.resumeThread(thread.id, { ...options, claude: { extra: { systemPrompt } } });
+thread = await engine.resumeThread(thread.id, { ...options, claude: { ...options.claude, extra: { ...options.claude?.extra, systemPrompt } } });
 ```
 
 ## Opening a thread
