@@ -24,6 +24,7 @@ function codexEngine(): Engine {
     "thread/start": () => ({ thread: { id: "t" }, model: "gpt-6-luna" }),
     "thread/resume": (params: any) => ({ thread: { id: params.threadId }, model: "gpt-6-luna" }),
     "thread/fork": () => ({ thread: { id: "f" }, model: "gpt-6-luna" }),
+    "turn/start": () => ({ turn: { id: "turn", items: [], status: "inProgress" } }),
     "account/read": () => ({ account: { type: "chatgpt", email: "someone@example.com", planType: "plus" }, requiresOpenaiAuth: true }),
     "initialize": () => ({ userAgent: "codex_cli_rs/0.164.0 (Mac OS 26.0; arm64)" }),
   };
@@ -82,7 +83,22 @@ const probes: Probe[] = [
   { name: "realtime", claimed: (c) => c.realtime, use: (_engine, thread) => thread.realtime() },
   { name: "settings", claimed: (c) => c.settings, use: (_engine, thread) => thread.settings() },
   { name: "setSetting", claimed: (c) => c.settings, use: (_engine, thread) => thread.setSetting("model", "x") },
+  { name: "pendingWork", claimed: (c) => c.pendingWork, use: (_engine, thread) => thread.pendingWork() },
+  { name: "steerReceipts", claimed: (c) => c.steerReceipts, use: (_engine, thread) => steerAndClose(thread) },
+  ...(["turn", "work", "all"] as const).map((scope): Probe => ({
+    name: `stopScopes: ${scope}`,
+    claimed: (c) => c.stopScopes.includes(scope),
+    // The fakes never end a turn that's stopped, so this is the forced stop too.
+    use: (_engine, thread) => thread.run("x").interrupt({ scope, forceAfterMs: 5 }),
+  })),
 ];
+
+/** Steers a turn nobody answers. An engine with receipts knows the steer was never read; one without can't say, or takes none. */
+async function steerAndClose(thread: Thread): Promise<void> {
+  const steer = await thread.run("x").steer("y").catch(() => undefined);
+  await thread.close();
+  if (!steer || await steer.outcome === "unknown") throw new UnsupportedFeatureError("say what became of a steer", thread.provider);
+}
 
 /** Whether a call, sync or async, failed because the feature is unsupported. Other failures do not count. */
 async function unsupported(call: () => unknown): Promise<boolean> {

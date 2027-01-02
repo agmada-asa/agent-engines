@@ -28,13 +28,14 @@ async function files(folder: string): Promise<string[]> {
 }
 
 test("turnError sorts runtime errors into the same kinds for every engine", () => {
-  assert.deepEqual(turnError(new RuntimeAuthError("Sign in.")), { kind: "auth", message: "Sign in." });
-  assert.equal(turnError(new RuntimeConnectionError("Gone.")).kind, "connection");
+  assert.deepEqual(turnError(new RuntimeAuthError("Sign in.")), { kind: "auth", message: "Sign in.", retryable: false });
+  assert.deepEqual(turnError(new RuntimeConnectionError("Gone.")), { kind: "connection", message: "Gone.", retryable: true });
+  assert.equal(turnError(new main.ThreadInUseError("t1")).kind, "thread-in-use");
   assert.equal(turnError(new RuntimeModelUnavailableError("No such model.")).kind, "model");
   assert.equal(turnError(new RuntimeModelSubstitutionError("a", "b", "Claude")).kind, "model");
   assert.equal(turnError(new AcpRpcError("session/prompt", -32000, "Authentication required")).kind, "other", "ACP's auth code is the ACP engine's to read");
   assert.equal(turnError(new AgentEngineError("x")).kind, "other");
-  assert.deepEqual(turnError("plain"), { kind: "other", message: "plain" });
+  assert.deepEqual(turnError("plain"), { kind: "other", message: "plain", retryable: false });
 });
 
 test("the main entry point and agent-engines/internals export different things", () => {

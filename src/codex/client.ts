@@ -233,6 +233,12 @@ export class CodexClient {
   private processClosed = false;
   private terminationRequested = false;
   private forceKillTimer?: ReturnType<typeof setTimeout>;
+  private hasExited!: () => void;
+  /**
+   * Settles when the child is gone, which a stuck one is only once it's killed, seconds after `close`.
+   * Until then it still holds the threads it had open, and another app-server can't open them.
+   */
+  readonly exited = new Promise<void>((resolve) => (this.hasExited = resolve));
 
   /**
    * Spawns the child, completes `initialize` and checks the serving version.
@@ -341,9 +347,9 @@ export class CodexClient {
     });
   }
 
-  /** Stops the child, rejects pending requests and notifies close listeners once. */
-  async close(): Promise<void> {
-    this.shutdown(new RuntimeConnectionError("Codex app-server connection closed."));
+  /** Stops the child, rejects pending requests and notifies close listeners once. `reason` is the error they all get. */
+  async close(reason: Error = new RuntimeConnectionError("Codex app-server connection closed.")): Promise<void> {
+    this.shutdown(reason);
   }
 
   private async initialize(minimumVersion: string, clientName: string): Promise<void> {
@@ -507,12 +513,15 @@ export class CodexClient {
   }
 
   private handleProcessError(error: unknown): void {
+    // One that never started has no exit to report.
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") this.hasExited();
     const failure = new RuntimeConnectionError(`Codex app-server process failed: ${error instanceof Error ? error.message : "unknown error"}`, { cause: error });
     this.shutdown(failure);
   }
 
   private handleProcessClose(): void {
     this.processClosed = true;
+    this.hasExited();
     if (this.forceKillTimer) clearTimeout(this.forceKillTimer);
     this.shutdown(new RuntimeConnectionError("Codex app-server process exited."));
   }

@@ -24,7 +24,7 @@ test("text and reasoning deltas, and the final message", () => {
   const reasoning = n.normalize("item/completed", { threadId: T, turnId: "turn-1", item: { type: "reasoning", id: "r1", summary: ["a", "b"], content: [] } });
   assert.deepEqual(reasoning[0], { threadId: T, turnId: "turn-1", type: "reasoning.done", itemId: "r1", text: "a\n\nb" });
   const completed = n.normalize("turn/completed", { threadId: T, turn: { id: "turn-1", status: "completed", items: [], error: null } });
-  assert.deepEqual(completed, [{ threadId: T, turnId: "turn-1", type: "turn.completed", status: "completed", text: "Hello" }]);
+  assert.deepEqual(completed, [{ threadId: T, turnId: "turn-1", type: "turn.completed", status: "completed", text: "Hello", threadState: "reusable", prompt: "kept" }]);
 });
 
 test("ignores other threads", () => {
@@ -204,7 +204,7 @@ test("a usage-limit failure keeps its reset time after an update for another buc
 test("an interrupted turn completes with status interrupted", () => {
   const n = normalizer();
   const events = n.normalize("turn/completed", { threadId: T, turn: { id: "turn-1", status: "interrupted", items: [], error: null } });
-  assert.deepEqual(events, [{ threadId: T, turnId: "turn-1", type: "turn.completed", status: "interrupted", text: "" }]);
+  assert.deepEqual(events, [{ threadId: T, turnId: "turn-1", type: "turn.completed", status: "interrupted", text: "", threadState: "reusable", prompt: "kept" }]);
 });
 
 test("compaction, reroutes and resolved requests", () => {
@@ -215,7 +215,10 @@ test("compaction, reroutes and resolved requests", () => {
 });
 
 test("classifyCodexError", () => {
-  assert.deepEqual(classifyCodexError({ message: "busy", codexErrorInfo: "serverOverloaded" }, [{ status: "rejected", resetsAt: new Date("2026-10-22T13:00:00Z") }]), { kind: "rate-limit", message: "busy" });
+  assert.deepEqual(classifyCodexError({ message: "busy", codexErrorInfo: "serverOverloaded" }, [{ status: "rejected", resetsAt: new Date("2026-10-22T13:00:00Z") }]), { kind: "rate-limit", message: "busy", retryable: true });
+  // The model's servers failed, so the same message can work later although the kind doesn't say so.
+  assert.deepEqual(classifyCodexError({ message: "oops", codexErrorInfo: "internalServerError" }), { kind: "other", message: "oops", retryable: true });
+  assert.equal(classifyCodexError({ message: "x", codexErrorInfo: "badRequest" }).retryable, false);
   assert.equal(classifyCodexError({ message: "x", codexErrorInfo: "contextWindowExceeded" }).kind, "context-window");
   assert.equal(classifyCodexError({ message: "x", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } } }).kind, "connection");
   assert.equal(classifyCodexError({ message: "x", codexErrorInfo: "unauthorized" }).kind, "auth");
@@ -230,14 +233,14 @@ test("classifyCodexError: Codex 0.177 spend caps, policy blocks and persistent d
   const rejected = [{ status: "rejected" as const, resetsAt: new Date("2026-12-13T13:00:00Z") }];
   for (const info of ["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"]) {
     // A spend cap doesn't reset with the subscription window.
-    assert.deepEqual(classifyCodexError({ message: "cap", codexErrorInfo: info }, rejected), { kind: "usage-limit", message: "cap" });
+    assert.deepEqual(classifyCodexError({ message: "cap", codexErrorInfo: info }, rejected), { kind: "usage-limit", message: "cap", retryable: true });
   }
   for (const info of ["cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied"]) {
     assert.equal(classifyCodexError({ message: "blocked", codexErrorInfo: info }).kind, "policy");
   }
   assert.deepEqual(
     classifyCodexError({ message: "Incomplete response returned, reason: reasoning_deadline_exceeded", codexErrorInfo: "other" }),
-    { kind: "deadline", message: "Incomplete response returned, reason: reasoning_deadline_exceeded" },
+    { kind: "deadline", message: "Incomplete response returned, reason: reasoning_deadline_exceeded", retryable: false },
   );
   assert.equal(classifyCodexError({ message: "x", codexErrorInfo: "reasoningDeadlineExceeded" }).kind, "deadline");
   assert.equal(classifyCodexError({ message: "Incomplete response returned, reason: max_output_tokens", codexErrorInfo: null }).kind, "other");

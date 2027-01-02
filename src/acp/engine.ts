@@ -13,17 +13,19 @@
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
-import { AgentEngineError, SteerRejectedError, UnsupportedFeatureError, turnError } from "../errors.ts";
+import { AgentEngineError, RuntimeConnectionError, SteerRejectedError, UnsupportedFeatureError, turnError, turnFailure } from "../errors.ts";
 import { isTextMedia, localFileSearch, readFileInput } from "../files.ts";
 import { seedPreamble } from "../handoff.ts";
 import { reviewPrompt } from "../review.ts";
 import { acpRuntimeVersion, acpUpdateRuntime, type AcpUpdater } from "../runtime-updates.ts";
+import { OpenDeadline, costliest, endWithin, goneBy, keepsProcess, optionChanged, optionKeys, stillHeld, stopSettings } from "../lifecycle.ts";
 import { TurnHandle, closeThreads, emitTo, inputParts, prefixInput } from "../turn.ts";
 import type {
   AgentEvent,
   AgentRequest,
   Availability,
   Capabilities,
+  ChangePlan,
   CommandInfo,
   ContextUsage,
   EffectiveConfig,
@@ -33,6 +35,7 @@ import type {
   ForkOptions,
   Goal,
   HistoryTurn,
+  InterruptOptions,
   LastTurn,
   ListThreadsOptions,
   LoginFlow,
@@ -45,6 +48,7 @@ import type {
   RuntimeUpdateOptions,
   RuntimeUpdateResult,
   RuntimeVersionStatus,
+  PendingWork,
   PluginInfo,
   PortableTranscript,
   RealtimeSession,
@@ -60,6 +64,7 @@ import type {
   TokenUsage,
   TranscriptEntry,
   Turn,
+  TurnError,
   TurnInput,
   TurnOptions,
   TurnResult,
@@ -152,14 +157,24 @@ function modeId(modes: Json | undefined, options: readonly Json[], mode: ThreadM
   return initial ?? candidates[0]?.id;
 }
 
+/** ACP has one stop, for the turn and all the agent runs for it. What that reaches is the agent's choice. */
+const STOP_SCOPES = ["work"] as const;
+
+/** Longest between two looks at whether a silent agent has said something. */
+const LISTEN_MS = 50;
+
 /** An agent through ACP. */
 export class AcpEngine implements Engine {
   readonly provider = "acp" as const;
   private client?: Promise<AcpClient>;
   /** The newest agent process, whether or not it has finished starting. */
   private newest?: AcpClient;
+  /** Settles when the last agent process is gone, so the next one doesn't share its sessions with it. */
+  private leaving?: Promise<void>;
   private init?: AcpInit;
   private readonly threads = new Set<AcpThread>();
+  /** How many sessions are being opened. */
+  private openings = 0;
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly seenModes = new Set<ThreadMode>(["default"]);
   private probed?: Promise<{ models: ModelInfo[]; commands: CommandInfo[] }>;
@@ -201,6 +216,8 @@ export class AcpEngine implements Engine {
     return {
       provider: "acp",
       steer: false,
+      steerReceipts: false,
+      stopScopes: [...STOP_SCOPES],
       compact: false,
       fork: sessions.fork != null,
       rewind: false,
@@ -219,6 +236,7 @@ export class AcpEngine implements Engine {
       shell: false,
       listTasks: false,
       stopTask: false,
+      pendingWork: false,
       mcp: { setServers: false, reconnect: false, toggle: false, login: false, readResource: false },
       runtimeUpdate: Boolean(this.options.updater),
       login: false,
@@ -435,7 +453,33 @@ export class AcpEngine implements Engine {
     return true;
   }
 
+  /** @internal Counts a session being opened, until the returned function is called. */
+  startOpening(): () => void {
+    this.openings += 1;
+    return () => void (this.openings -= 1);
+  }
+
+  /**
+   * @internal Whether the agent has to stay although it won't stop a turn of `thread`'s: it's still
+   * responding, and another thread is busy on it. ACP has no ping, so anything the agent sends counts.
+   */
+  async neededBeyond(thread: AcpThread, client: AcpClient): Promise<boolean> {
+    if (!this.openings && ![...this.threads].some((other) => other !== thread && other.activeTurn)) return false;
+    const before = client.messages;
+    if (record(this.agentCapabilities.sessionCapabilities)?.list != null) void client.request("session/list", {}).catch(() => undefined);
+    let listening = true;
+    const answers = (async () => {
+      while (listening && client.messages === before) await new Promise((resolve) => setTimeout(resolve, LISTEN_MS));
+      return listening;
+    })();
+    const needed = await keepsProcess(Promise.resolve(true), answers);
+    listening = false;
+    return needed;
+  }
+
   private async connect(): Promise<AcpClient> {
+    await this.leaving;
+    if (this.closed) throw new AgentEngineError(`This ${this.name} engine is closed.`);
     const client = AcpClient.connect({
       command: this.options.command,
       args: this.options.args ?? [],
@@ -454,6 +498,10 @@ export class AcpEngine implements Engine {
     });
     client.onClose((error) => {
       this.client = undefined;
+      const leaving = goneBy(client.exited).then(() => {
+        if (this.leaving === leaving) this.leaving = undefined;
+      });
+      this.leaving = leaving;
       for (const thread of this.threads) thread.lost(error);
     });
     let init: AcpInit;
@@ -601,6 +649,22 @@ interface OpenSource {
   preferLoad?: boolean;
 }
 
+/** One try at opening a session. `late` once it's over, so whatever still arrives for it is nobody's. */
+interface OpenAttempt {
+  late: boolean;
+  deadline: OpenDeadline;
+}
+
+/** Updates that are a turn's own output. */
+const TURN_OUTPUT = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
+
+/** How a turn ends. */
+interface Outcome {
+  status: TurnResult["status"];
+  usage?: TokenUsage;
+  error?: TurnError;
+}
+
 /** One ACP session. */
 class AcpThread implements Thread {
   readonly provider = "acp" as const;
@@ -621,6 +685,18 @@ class AcpThread implements Thread {
   private followUp?: string;
   /** Whether the caller interrupted the running turn. */
   private interrupting = false;
+  /** The session being reopened, shared by every call that needs it. */
+  private opening?: Promise<void>;
+  /** The try at opening under way. */
+  private attempt?: OpenAttempt;
+  /** How a turn being ended by force ends, if the agent goes meanwhile. */
+  private forced?: { turn: TurnHandle; outcome: Outcome };
+  /** A turn that ended here by force while the agent carries on with it. Until the agent answers it, nothing else can run. */
+  private stuck?: TurnHandle;
+  /** What the app last asked for, which the session is reopened with. */
+  private readonly chosen: Pick<ThreadOptions, "model" | "effort" | "mode">;
+  /** The options as they were when the thread opened, for `planChange`. */
+  private readonly openedWith: ReturnType<typeof optionKeys>;
 
   constructor(
     private readonly engine: AcpEngine,
@@ -632,6 +708,9 @@ class AcpThread implements Thread {
     if (options.outputSchema) throw new UnsupportedFeatureError("return structured output", engine.name);
     if (options.limits && Object.values(options.limits).some((value) => value !== undefined)) throw new UnsupportedFeatureError("enforce turn limits", engine.name);
     if (options.agents && Object.keys(options.agents).length) throw new UnsupportedFeatureError("take custom subagents", engine.name);
+    this.stopSettings();
+    this.openedWith = optionKeys(options);
+    this.chosen = { model: options.model, effort: options.effort, mode: options.mode };
     this.id = resumeId ?? "";
     this.normalizer = new AcpNormalizer(this.id);
     this.seedPending = !resumeId && Boolean(options.seed?.turns.length);
@@ -647,8 +726,27 @@ class AcpThread implements Thread {
     return this.normalizer.title;
   }
 
-  /** Opens a new session, or resumes, loads or forks a saved one. */
+  private stopSettings(options?: InterruptOptions): Required<InterruptOptions> {
+    return stopSettings(this.options.interrupt, options, { name: this.engine.name, scopes: STOP_SCOPES });
+  }
+
+  /** Opens a new session, or resumes, loads or forks a saved one, in the time it may take. */
   async open(source: OpenSource = {}): Promise<void> {
+    const attempt: OpenAttempt = { late: false, deadline: new OpenDeadline(this.options.openTimeoutMs, this.engine.name) };
+    this.attempt = attempt;
+    const opened = this.engine.startOpening();
+    try {
+      await attempt.deadline.race(this.load(attempt, source));
+    } finally {
+      attempt.late = true;
+      this.attempt = undefined;
+      // A load that never answers mustn't go on taking the session's updates for a replay.
+      this.replaying = false;
+      opened();
+    }
+  }
+
+  private async load(attempt: OpenAttempt, source: OpenSource): Promise<void> {
     const client = await this.engine.connection();
     const agent = this.engine.agentCapabilities;
     const sessions = record(agent.sessionCapabilities) ?? {};
@@ -660,17 +758,29 @@ class AcpThread implements Thread {
         return await call();
       } catch (error) {
         // -32000 is ACP's "authentication required".
-        if (error instanceof AcpRpcError && error.code === -32000 && (await this.engine.authenticate(client))) return call();
+        if (!(error instanceof AcpRpcError) || error.code !== -32000 || attempt.late) throw error;
+        // Someone may be signing in in a browser, which takes as long as it takes.
+        attempt.deadline.pause();
+        const signedIn = await this.engine.authenticate(client);
+        if (!attempt.late) attempt.deadline.resume();
+        if (signedIn) return call();
         throw error;
       }
+    };
+    /** Whether nobody is waiting for a new session any more. If so, the agent is told to drop it. */
+    const unwanted = (sessionId: unknown): boolean => {
+      if (attempt.late && sessions.close != null) void client.request("session/close", { sessionId }).catch(() => undefined);
+      return attempt.late;
     };
     let response: Json;
     if (source.forkOf) {
       response = await withAuth(() => client.request<Json>("session/fork", { sessionId: source.forkOf, ...params }));
+      if (unwanted(response.sessionId)) return;
       this.id = String(response.sessionId);
       this.normalizer = new AcpNormalizer(this.id);
     } else if (!this.id) {
       response = await withAuth(() => client.request<Json>("session/new", params));
+      if (unwanted(response.sessionId)) return;
       this.id = String(response.sessionId);
       this.normalizer = new AcpNormalizer(this.id);
     } else if (agent.loadSession === true && (source.preferLoad || !this.loadedOnce || sessions.resume == null)) {
@@ -679,7 +789,8 @@ class AcpThread implements Thread {
       const stop = this.engine.startLoading(this);
       this.replaying = true;
       try {
-        response = await withAuth(() => client.request<Json>("session/load", { sessionId: this.id, ...params }, { timeoutMs: 0 }));
+        // It takes as long as the conversation is long, so each message it replays starts the clock again.
+        response = await attempt.deadline.within(withAuth(() => client.request<Json>("session/load", { sessionId: this.id, ...params }, { timeoutMs: 0 })));
       } finally {
         this.replaying = false;
         stop();
@@ -690,15 +801,17 @@ class AcpThread implements Thread {
     } else {
       throw new UnsupportedFeatureError("resume sessions", this.engine.name);
     }
+    if (attempt.late) return;
     this.loadedOnce = true;
     this.loadedOn = client;
     this.modes = record(response?.modes);
     if (Array.isArray(response?.configOptions)) this.normalizer.configOptions = response.configOptions;
     this.initialMode ??= this.modes?.currentModeId ?? optionIn(this.normalizer.configOptions, "mode")?.currentValue;
     if (modeId(this.modes, this.normalizer.configOptions, "plan", this.initialMode)) this.engine.sawMode("plan");
-    if (this.options.model) await this.setOption("model", this.options.model);
-    if (this.options.effort) await this.setOption("thought_level", this.options.effort);
-    if (this.options.mode) await this.setMode(this.options.mode);
+    const { model, effort, mode } = this.chosen;
+    if (model) await this.setOption("model", model);
+    if (effort) await this.setOption("thought_level", effort);
+    if (mode) await this.setMode(mode);
   }
 
   private loadedOnce = false;
@@ -732,19 +845,31 @@ class AcpThread implements Thread {
       let usage: TokenUsage | undefined;
       try {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", this.engine.name);
+        if (this.stuck) {
+          const error = { ...turnFailure("other", stillHeld(this.engine.name)), retryable: true };
+          return this.finish(turn, { status: "failed", error });
+        }
         const client = await this.ready();
+        // Stopped while it waited: its settings mustn't reach the turns after it.
+        if (turn.done) return;
         // Reloading the session after the agent restarted replaced the normalizer; this turn starts on the new one.
         if (this.normalizer.turnId !== turn.turnId) this.normalizer.startTurn(turn.turnId!, text);
-        if (turnOptions.model) await this.setOption("model", turnOptions.model);
-        if (turnOptions.effort) await this.setOption("thought_level", turnOptions.effort);
-        if (turnOptions.mode) await this.setMode(turnOptions.mode);
+        const { model, effort, mode } = turnOptions;
+        if (model) await this.setOption("model", model);
+        if (effort) await this.setOption("thought_level", effort);
+        if (mode) await this.setMode(mode);
+        // Only once the agent has taken them, as reopening with one it refuses would fail every time.
+        Object.assign(this.chosen, model && { model }, effort && { effort }, mode && { mode });
         if (turnOptions.access) this.access = turnOptions.access;
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
-        this.seedPending = false;
         let prompt = await this.promptBlocks(prefixInput(input, preamble));
+        if (turn.done) return;
+        this.seedPending = false;
+        turn.prompt = "unknown";
         for (;;) {
           const response = await client.request<Json>("session/prompt", { sessionId: this.id, prompt }, { timeoutMs: 0 });
           if (turn.done || this.current !== turn) return;
+          turn.prompt = "kept";
           usage = addUsage(usage, acpUsage(response?.usage));
           if (this.interrupting) return this.finish(turn, { status: "interrupted", usage });
           const followUp = this.followUp;
@@ -758,9 +883,17 @@ class AcpThread implements Thread {
         }
       } catch (error) {
         this.failTurn(turn, error, usage);
+      } finally {
+        // The agent has answered the turn it was still holding, so the session is free again.
+        if (this.stuck === turn) this.letGo();
       }
     })();
     return turn;
+  }
+
+  private letGo(): void {
+    this.stuck = undefined;
+    this.dispatch({ threadId: this.id, turnId: "", type: "status", status: { state: "idle" } });
   }
 
   compact(): Turn {
@@ -789,8 +922,9 @@ class AcpThread implements Thread {
     return { turnId: turn.id, status: "unknown", text: reply?.kind === "message" ? reply.text : "" };
   }
 
-  async interruptTurn(turnId: string): Promise<void> {
-    if (this.current && !this.current.done && this.current.turnId === turnId) await this.current.interrupt();
+  async interruptTurn(turnId: string, options?: InterruptOptions): Promise<void> {
+    this.stopSettings(options);
+    if (this.current && !this.current.done && this.current.turnId === turnId) await this.current.interrupt(options);
   }
 
   async mcpStatus(): Promise<McpServerState[]> {
@@ -837,6 +971,51 @@ class AcpThread implements Thread {
 
   async stopTask(): Promise<void> {
     throw new UnsupportedFeatureError("stop background tasks", this.engine.name);
+  }
+
+  async pendingWork(): Promise<PendingWork[]> {
+    throw new UnsupportedFeatureError("say what it has left running", this.engine.name, "activeTurn says whether a turn is");
+  }
+
+  async planChange(options: ThreadOptions): Promise<ChangePlan> {
+    const changes: Array<[keyof ThreadOptions, ChangePlan["how"]]> = [];
+    const offered = this.normalizer.configOptions;
+    for (const [name, category] of [["model", "model"], ["effort", "thought_level"]] as const) {
+      const option = optionIn(offered, category);
+      const wanted = options[name];
+      if (wanted === undefined || wanted === (option?.currentValue ?? this.chosen[name])) continue;
+      changes.push([name, optionValues(option).some((entry) => entry.value === wanted) ? "live" : "refused"]);
+    }
+    if (options.mode !== undefined) {
+      const wanted = modeId(this.modes, offered, options.mode, this.initialMode);
+      const current = this.modes?.currentModeId ?? optionIn(offered, "mode")?.currentValue;
+      // An agent with no modes is in its default one.
+      if (wanted !== current) changes.push(["mode", wanted ? "live" : "refused"]);
+    }
+    if (options.access !== undefined && options.access !== this.access) changes.push(["access", "live"]);
+    if (options.cwd !== this.options.cwd) changes.push(["cwd", "new-thread"]);
+    for (const name of ["instructions", "outputSchema", "limits", "agents", "serviceTier"] as const) {
+      if (optionChanged(this.openedWith, options, name)) changes.push([name, "refused"]);
+    }
+    if (optionChanged(this.openedWith, options, "mcpServers")) {
+      changes.push(["mcpServers", this.takesMcpServers(options.mcpServers) ? "reopen" : "refused"]);
+    }
+    if (optionChanged(this.openedWith, options, "additionalDirectories")) {
+      changes.push(["additionalDirectories", record(this.engine.agentCapabilities.sessionCapabilities)?.additionalDirectories != null ? "reopen" : "refused"]);
+    }
+    const plan = costliest(changes);
+    // All this engine can know of: an agent doesn't say what else it has running.
+    const turn = plan.how === "reopen" && this.activeTurn && this.current;
+    return { ...plan, blockedBy: turn ? [{ id: turn.turnId!, kind: "turn", description: "The running turn", lostOnClose: true }] : [] };
+  }
+
+  private takesMcpServers(servers: ThreadOptions["mcpServers"]): boolean {
+    try {
+      acpMcpServers(servers, record(this.engine.agentCapabilities.mcpCapabilities)?.http === true);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async setMcpServers(): Promise<McpChangeResult> {
@@ -912,6 +1091,12 @@ class AcpThread implements Thread {
 
   /** @internal One `session/update` for this session. */
   update(update: Json): void {
+    if (this.replaying) this.attempt?.deadline.restart();
+    else if (TURN_OUTPUT.has(update.sessionUpdate)) {
+      // Everything about a turn stopped by force was over for the app then.
+      if (this.stuck) return;
+      if (this.current && !this.current.done && this.current.prompt === "unknown") this.current.prompt = "kept";
+    }
     // Hide the agent's response to the declined option request while the user's words wait.
     if (this.followUp !== undefined && (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk")) return;
     for (const event of this.normalizer.normalize(update, this.replaying)) this.dispatch(event);
@@ -920,8 +1105,12 @@ class AcpThread implements Thread {
   /** @internal The agent connection dropped: fail the running turn and reopen on next use. */
   lost(error: Error): void {
     this.loadedOn = undefined;
+    this.stuck = undefined;
     this.cancelRequests();
-    if (this.current && !this.current.done) this.failTurn(this.current, error);
+    const turn = this.current;
+    if (!turn || turn.done) return;
+    if (this.forced?.turn === turn) this.finish(turn, this.forced.outcome);
+    else this.failTurn(turn, error);
   }
 
   /**
@@ -931,6 +1120,7 @@ class AcpThread implements Thread {
    * asks for the user's choice, not for permission, so no access level can answer it.
    */
   permission(p: Json): Promise<unknown> {
+    if (this.stuck) return Promise.resolve({ outcome: { outcome: "cancelled" } });
     const options: Json[] = Array.isArray(p.options) ? p.options : [];
     const call = record(p.toolCall) ?? {};
     const id = String(call.toolCallId ?? randomUUID());
@@ -1008,6 +1198,7 @@ class AcpThread implements Thread {
 
   /** @internal An elicitation, surfaced as a `request` event. */
   elicitation(p: Json): Promise<unknown> {
+    if (this.stuck) return Promise.resolve({ action: "cancel" });
     return new Promise((resolve) => {
       let settled = false;
       const settle = (answer: unknown) => {
@@ -1038,12 +1229,16 @@ class AcpThread implements Thread {
       steer: async () => {
         throw new SteerRejectedError(`${this.engine.name} takes one prompt at a time; wait for the turn to end.`);
       },
-      interrupt: async () => {
+      interrupt: async (options) => {
+        const { forceAfterMs } = this.stopSettings(options);
         if (turn.done || this.current !== turn) return;
         this.followUp = undefined;
         this.interrupting = true;
+        // Nothing has gone to the agent yet, and now nothing will.
+        if (turn.prompt === "dropped") return this.finish(turn, { status: "interrupted" });
         this.loadedOn?.notify("session/cancel", { sessionId: this.id });
         this.cancelRequests();
+        await endWithin(turn, Promise.resolve(), forceAfterMs, () => this.forceEnd(turn, { status: "interrupted" }));
       },
     });
     turn.setId(randomUUID());
@@ -1051,6 +1246,7 @@ class AcpThread implements Thread {
     // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
     void turn.result.then(() => {
       if (this.current === turn) this.current = undefined;
+      if (this.forced?.turn === turn) this.forced = undefined;
     });
     this.interrupting = false;
     this.normalizer.startTurn(turn.turnId!, prompt);
@@ -1058,11 +1254,36 @@ class AcpThread implements Thread {
     return turn;
   }
 
+  /**
+   * Ends a turn the agent won't end. Its process is replaced, unless other threads are busy on it and it's
+   * still responding: then the turn ends only here, and the thread can't be used until the agent answers it.
+   */
+  private async forceEnd(turn: TurnHandle, outcome: Outcome): Promise<void> {
+    const { loadedOn: client } = this;
+    if (turn.done || this.current !== turn) return;
+    if (!client) return this.finish(turn, outcome);
+    this.forced = { turn, outcome };
+    const needed = await this.engine.neededBeyond(this, client);
+    if (turn.done) return;
+    const warn = (message: string) => this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "notice", kind: "warning", message });
+    if (!needed) {
+      warn(`${this.engine.name} didn't stop in time, so its process was ended, with any background work in it. A command it was running can carry on by itself.`);
+      // This ends the turn too, through `lost`.
+      return client.close(new RuntimeConnectionError(`The ${this.engine.name} process was ended because it didn't stop another thread's turn in time.`));
+    }
+    warn(stillHeld(this.engine.name));
+    this.stuck = turn;
+    this.finish(turn, outcome);
+  }
+
   /** The connection, reopening the session if the agent was restarted. */
   private async ready(): Promise<AcpClient> {
     if (this.closed) throw new AgentEngineError("This thread is closed.");
     const client = await this.engine.connection();
-    if (this.loadedOn !== client) await this.open();
+    if (this.loadedOn !== client) {
+      this.opening ??= this.open().finally(() => (this.opening = undefined));
+      await this.opening;
+    }
     return client;
   }
 
@@ -1132,33 +1353,40 @@ class AcpThread implements Thread {
     if (stopReason === "end_turn") return this.finish(turn, { status: "completed", usage });
     if (stopReason === "refusal") {
       this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "notice", kind: "refusal", message: `${this.engine.name} declined this request.` });
-      return this.finish(turn, { status: "failed", usage, error: { kind: "policy", message: `${this.engine.name} declined this request.` } });
+      return this.finish(turn, { status: "failed", usage, error: turnFailure("policy", `${this.engine.name} declined this request.`) });
     }
     // max_tokens and max_turn_requests are the agent's own limits.
-    this.finish(turn, { status: "failed", usage, error: { kind: "limit", message: `${this.engine.name} stopped: ${stopReason}.` } });
+    this.finish(turn, { status: "failed", usage, error: turnFailure("limit", `${this.engine.name} stopped: ${stopReason}.`) });
   }
 
-  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; usage?: TokenUsage; error?: TurnResult["error"] }): void {
+  private finish(turn: TurnHandle, outcome: Outcome): void {
     if (turn.done) return;
     this.followUp = undefined;
     for (const event of this.normalizer.endTurn(outcome.status === "failed" ? "failed" : outcome.status)) this.dispatch(event);
     const base = { threadId: this.id, turnId: turn.turnId! };
     const text = outcome.status === "failed" ? "" : this.normalizer.reply;
-    const usage = outcome.usage ? { usage: outcome.usage } : {};
+    const ending = {
+      ...(outcome.usage ? { usage: outcome.usage } : {}),
+      threadState: this.stuck ? "broken" as const : "reusable" as const,
+      prompt: turn.prompt,
+    };
     const event: AgentEvent = outcome.status === "failed"
-      ? { ...base, type: "turn.failed", error: outcome.error ?? { kind: "other", message: "The turn failed." }, ...usage }
-      : { ...base, type: "turn.completed", status: outcome.status, text, ...usage };
+      ? { ...base, type: "turn.failed", error: outcome.error ?? turnFailure("other", "The turn failed."), ...ending }
+      : { ...base, type: "turn.completed", status: outcome.status, text, ...ending };
     this.dispatch(event);
     this.cancelRequests();
     this.last = { turnId: base.turnId, status: outcome.status, text };
-    turn.finish({ ...base, status: outcome.status, text, ...usage, ...(outcome.error ? { error: outcome.error } : {}) });
+    turn.finish({ ...base, status: outcome.status, text, ...ending, ...(outcome.error ? { error: outcome.error } : {}) });
   }
 
   private failTurn(turn: TurnHandle, error: unknown, usage?: TokenUsage): void {
-    const failure = turnError(error);
+    let failure = turnError(error);
     // ACP's "authentication required" JSON-RPC error.
-    if (error instanceof AcpRpcError && error.code === -32000) failure.kind = "auth";
-    else if (error instanceof AcpRpcError && isQuotaError(error)) failure.kind = "usage-limit";
+    if (error instanceof AcpRpcError && error.code === -32000) {
+      failure = turnFailure("auth", failure.message);
+      // Asked to sign in before it would take the message.
+      if (turn.prompt === "unknown") turn.prompt = "dropped";
+    } else if (error instanceof AcpRpcError && isQuotaError(error)) failure = turnFailure("usage-limit", failure.message);
     this.finish(turn, { status: "failed", usage, error: failure });
   }
 

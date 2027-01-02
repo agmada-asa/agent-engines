@@ -12,8 +12,8 @@ import { fakeSpawner } from "./fake-app-server.ts";
 import { fakeClaudeSdk, replyMessages } from "./fake-claude-sdk.ts";
 
 const delta = (index: number): AgentEvent => ({ threadId: "t", turnId: "1", type: "text.delta", itemId: "i", delta: String(index) });
-const handle = () => new TurnHandle("t", { steer: async () => undefined, interrupt: async () => undefined });
-const finish = (turn: TurnHandle) => turn.finish({ threadId: "t", turnId: "1", status: "completed", text: "" });
+const handle = () => new TurnHandle("t", { steer: async () => ({ id: "s", outcome: Promise.resolve("read") }), interrupt: async () => undefined });
+const finish = (turn: TurnHandle) => turn.finish({ threadId: "t", turnId: "1", status: "completed", text: "", threadState: "reusable", prompt: "kept" });
 
 /** The deltas a turn hands out, as the numbers they were pushed with. */
 async function read(turn: Turn, each: (index: number) => void = () => undefined): Promise<number[]> {

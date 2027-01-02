@@ -52,12 +52,16 @@ if (result.status === "failed") handle(result.error?.kind);
 ## Rules that are easy to get wrong
 
 - **Model IDs differ by runtime.** `"haiku"` is a Claude model. Read `await engine.models()` rather than hard-coding a model for another runtime.
-- **`turn.result` never rejects.** Branch on `status` (`completed`, `interrupted`, `failed`) and `error.kind` (`usage-limit`, `rate-limit`, `auth`, `model`, `connection`, `context-window`, `limit`, `policy`, `deadline`, `other`). `usage-limit` and `rate-limit` can carry `resetsAt`. Don't retry `policy` unchanged.
+- **`turn.result` never rejects.** Branch on `status` (`completed`, `interrupted`, `failed`) and `error.kind` (`usage-limit`, `rate-limit`, `auth`, `model`, `connection`, `context-window`, `limit`, `policy`, `deadline`, `thread-in-use`, `other`). Retry the same message only when `error.retryable`, after `error.resetsAt` if it's set. `result.prompt` says whether the message is already in the history: send it again after `dropped`, and something like "carry on" after `kept`.
+- **A steer that resolved hasn't been read yet.** `steer()` returns `{ id, outcome }`. Await `outcome` before telling the user the agent saw it, and send the message again only when it's `dropped`, never when it's `held`.
+- **`await turn.interrupt()` waits for the turn to end.** It ends by itself after 10 seconds even if the runtime is stuck, and also stops the thread's subagents and, on Codex, the turn's commands. Change that with `interrupt: { forceAfterMs, scope }` on the thread or the call.
+- **Before closing an idle thread, check `await thread.pendingWork()`.** It lists background commands, subagents and wakeups that closing would lose. ACP agents can't say.
+- **Before changing a thread's options, ask `await thread.planChange(options)`** whether `run()` takes the change, or the thread has to be reopened or started again, and what work that would end.
 - **Requests block the turn.** With `access: "ask"`, every `request` event (approval, question or MCP elicitation) waits until its `respond()` is called. Unanswered ones are cancelled when the turn ends.
 - **Keep one engine per runtime** for the app's lifetime and call `engine.close()` on shutdown. `createEngine` starts nothing until first use.
 - **Each Claude thread is its own process.** Close threads you're done with (`thread.close()`).
 - **`usage` is per turn** on every runtime. Add turns up for a thread's total; don't subtract one from the next.
-- **Changing `access` or `outputSchema` can need a restart on Claude.** While background work is running, such a turn fails instead of stopping it. Wait for the work, or call `thread.stopTask(id)`, then send the turn again.
+- **Changing `access` or `outputSchema` can need a restart on Claude.** While background work is running, such a turn fails instead of stopping it. Wait for the work, or call `thread.stopTask(id)`, then send the turn again. Something Claude has scheduled counts as work too.
 - **Resume with the same `cwd`:** `engine.resumeThread(id, { cwd })`. Store `thread.id`.
 - **Check `await engine.capabilities()`** before optional features (goals, compaction, rewind, structured output, steering). Unsupported methods throw `UnsupportedFeatureError`; ACP's `steer` throws `SteerRejectedError`.
 - **Some options are runtime-specific.** A "Not supported" option in `docs/reference/thread-options.md` throws rather than being ignored. Runtime-only settings go in `codex: {…}` or `claude: {…}`.

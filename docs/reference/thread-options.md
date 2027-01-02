@@ -25,9 +25,11 @@ What `startThread`, `resumeThread` and `forkThread` take, and what each option b
 | `additionalDirectories` | Workspace sandbox writable roots | SDK `additionalDirectories` | Sent when the agent takes them |
 | `fileCheckpoints` | A git snapshot of the folder before each turn, for `rewind({ files: true })` | File checkpointing, for `rewind({ files: true })` | Ignored |
 | `seed` | Injected as history | Put before the first message | Put before the first message |
+| `interrupt` | How long Stop waits before it forces, and how far it reaches. See [Stopping](/guide/steer-and-stop#stopping) | Same | `forceAfterMs` only; another `scope` than `work` is not supported |
+| `openTimeoutMs` | Longest opening the thread may take, 60 seconds by default | Same | Same, apart from signing in |
 | `fallbackModels`, `promptSuggestions`, `progressSummaries` | Ignored | SDK `fallbackModel`, `promptSuggestions`, `agentProgressSummaries` | Ignored |
 
-"Not supported" options throw `UnsupportedFeatureError` when set, rather than being dropped.
+"Not supported" options throw `UnsupportedFeatureError` when set, rather than being dropped. To see what changing an option on an open thread would take, ask [`planChange()`](/guide/steer-and-stop#changing-a-thread-s-options).
 
 ## Access levels
 

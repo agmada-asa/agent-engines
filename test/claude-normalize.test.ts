@@ -36,8 +36,8 @@ test("network and service failures remain recoverable without masking sign-in er
   }
   assert.equal(classifyClaudeError("Please run /login", "authentication_failed", rejected).kind, "auth");
   assert.equal(classifyClaudeError("Prompt is too long", undefined, rejected).kind, "context-window");
-  assert.deepEqual(classifyClaudeError("Overloaded", "overloaded", rejected), { kind: "rate-limit", message: "Overloaded" });
-  assert.deepEqual(classifyClaudeError("You hit your limit", "rate_limit", undefined), { kind: "usage-limit", message: "You hit your limit" });
+  assert.deepEqual(classifyClaudeError("Overloaded", "overloaded", rejected), { kind: "rate-limit", message: "Overloaded", retryable: true });
+  assert.deepEqual(classifyClaudeError("You hit your limit", "rate_limit", undefined), { kind: "usage-limit", message: "You hit your limit", retryable: true });
 });
 
 test("a previous turn's rejected allowance does not classify the next turn's failure", () => {
@@ -215,7 +215,7 @@ test("compaction, rate limits and refusal fallbacks", () => {
 
 test("classifyClaudeError", () => {
   const rejected = claudeRateLimit({ status: "rejected", resetsAt: 1800000000 });
-  assert.deepEqual(classifyClaudeError("Claude AI usage limit reached", undefined, rejected), { kind: "usage-limit", message: "Claude AI usage limit reached", resetsAt: new Date(1800000000 * 1000) });
+  assert.deepEqual(classifyClaudeError("Claude AI usage limit reached", undefined, rejected), { kind: "usage-limit", message: "Claude AI usage limit reached", retryable: true, resetsAt: new Date(1800000000 * 1000) });
   assert.equal(classifyClaudeError("You've hit your limit · resets 3pm", undefined, undefined).kind, "usage-limit");
   assert.equal(classifyClaudeError("Not logged in · Please run /login", "authentication_failed", undefined).kind, "auth");
   assert.equal(classifyClaudeError("Prompt is too long", undefined, undefined).kind, "context-window");
@@ -262,13 +262,13 @@ test("Claude's current allowance messages are usage limits even without the code
 
 test("explicit Claude failures take precedence over an allowance report", () => {
   const rejected = claudeRateLimit({ status: "rejected", resetsAt: 1800000000 });
-  for (const [text, code, kind] of [
-    ["Not logged in", "authentication_failed", "auth"],
-    ["Prompt is too long", undefined, "context-window"],
-    ["API Error: 529 overloaded", "overloaded", "rate-limit"],
-    ["fetch failed", undefined, "connection"],
-  ]) {
-    assert.deepEqual(classifyClaudeError(text!, code, rejected), { kind, message: text });
+  for (const [text, code, kind, retryable] of [
+    ["Not logged in", "authentication_failed", "auth", false],
+    ["Prompt is too long", undefined, "context-window", false],
+    ["API Error: 529 overloaded", "overloaded", "rate-limit", true],
+    ["fetch failed", undefined, "connection", true],
+  ] as const) {
+    assert.deepEqual(classifyClaudeError(text, code, rejected), { kind, message: text, retryable });
   }
   assert.equal(classifyClaudeError("API Error: 429 Too Many Requests", "rate_limit", rejected).kind, "usage-limit");
 });

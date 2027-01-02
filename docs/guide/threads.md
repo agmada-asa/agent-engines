@@ -47,7 +47,7 @@ await thread.run("Go ahead", { mode: "default", access: "accept-edits" }).result
 
 Claude Code switches mode, and most access levels, while it runs. It takes two things only at launch: permission to skip approvals, and which tools are off. So going to `full` on a thread that didn't start with it, or going to or from `read-only`, restarts the thread's process. The session is kept.
 
-A restart would stop the thread's background work, such as a dev server or a subagent still running. While there is any, a turn that needs a restart fails, its message names the work, and nothing changes. Wait for the work to end, or stop it with `stopTask()`, then send the turn again. A rewind restarts the process too, and does stop that work.
+A restart would stop the thread's background work, such as a dev server or a subagent still running. While there is any, a turn that needs a restart fails, its message names the work, and nothing changes. Something Claude has scheduled to do once counts too, because a restart would cancel it. Wait for the work to end, or stop it with `stopTask()`, then send the turn again. [`planChange()`](/guide/steer-and-stop#changing-a-thread-s-options) says beforehand whether a change needs a restart. A rewind restarts the process too, and does stop that work.
 
 The two runtimes end plan mode differently:
 

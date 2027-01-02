@@ -41,8 +41,10 @@ import {
   SteerRejectedError,
   UnsupportedFeatureError,
   turnError,
+  turnFailure,
 } from "../errors.ts";
 import { CLAUDE_CODE_MIN_VERSION } from "../compat.ts";
+import { OpenDeadline, SteerLedger, changedOptions, costliest, endWithin, optionKeys, stopSettings, valueKey } from "../lifecycle.ts";
 import { checkMinimumVersion } from "../versions.ts";
 import { claudeSessionVersion, runtimeVersion, updateRuntime } from "../runtime-updates.ts";
 import { attachedFilesNote, isTextMedia, localFileSearch, mediaTypeOf, readFileInput, saveAttachment } from "../files.ts";
@@ -55,6 +57,7 @@ import type {
   AgentRequest,
   Availability,
   Capabilities,
+  ChangePlan,
   CommandInfo,
   ContextUsage,
   EffectiveConfig,
@@ -64,6 +67,7 @@ import type {
   ForkOptions,
   Goal,
   HistoryTurn,
+  InterruptOptions,
   LastTurn,
   ListThreadsOptions,
   LoginFlow,
@@ -76,11 +80,14 @@ import type {
   RuntimeUpdateOptions,
   RuntimeUpdateResult,
   RuntimeVersionStatus,
+  PendingWork,
   PluginInfo,
   PortableTranscript,
   RealtimeSession,
   ReviewTarget,
   RewindResult,
+  SteerOutcome,
+  StopScope,
   TaskInfo,
   Thread,
   ThreadHistory,
@@ -111,8 +118,17 @@ const PROBE_TIMEOUT_MS = 30_000;
 /** How long a prewarmed thread waits for a `startThread` to claim it before it is closed. */
 const SPARE_TTL_MS = 10 * 60_000;
 
-/** Default `interruptGraceMs`. */
-const INTERRUPT_GRACE_MS = 15_000;
+/** Default `interruptGraceMs`. Shorter than Stop's default time limit, so a prompt Claude dropped doesn't cost the process. */
+const INTERRUPT_GRACE_MS = 8_000;
+
+/** Longest a turn whose reply is done waits for Claude to start on the steers, or the other input, it still has queued. */
+const FOLLOW_ON_LIMIT_MS = 10_000;
+
+/** How long after a Stop that ended background work Claude can wake to answer that. It does within milliseconds. */
+const QUIET_MS = 2_000;
+
+/** Longest opening a new process waits for a stuck one to go. The SDK kills one that ignores it after about 7 seconds. */
+const EXIT_LIMIT_MS = 8_000;
 
 /** Longest Claude's messages wait while an interrupt's receipt is settled. */
 const SETTLE_LIMIT_MS = 5_000;
@@ -133,6 +149,8 @@ const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif
 export const CLAUDE_CAPABILITIES: Capabilities = {
   provider: "claude",
   steer: true,
+  steerReceipts: true,
+  stopScopes: ["turn", "work", "all"],
   compact: true,
   fork: true,
   rewind: true,
@@ -151,6 +169,7 @@ export const CLAUDE_CAPABILITIES: Capabilities = {
   shell: false,
   listTasks: true,
   stopTask: true,
+  pendingWork: true,
   mcp: { setServers: true, reconnect: true, toggle: true, login: false, readResource: true },
   runtimeUpdate: true,
   login: false,
@@ -210,7 +229,8 @@ export interface ClaudeEngineOptions {
    * How long an interrupted turn waits for a prompt Claude neither gave back
    * nor started. Claude drops such a prompt without a result if it was still
    * held back (behind start-up work, say), so the turn then ends as
-   * `interrupted`. Defaults to 15 seconds.
+   * `interrupted`. Defaults to 8 seconds, so that it comes before Stop's own
+   * limit (`InterruptOptions.forceAfterMs`), which replaces the process.
    */
   interruptGraceMs?: number;
 }
@@ -432,28 +452,6 @@ function claudeSummary(info: { sessionId: string; summary?: string; lastModified
   };
 }
 
-/**
- * A key that is equal for equal thread options: plain values by content,
- * functions and objects such as in-process MCP servers by identity.
- */
-function optionsKey(options: ThreadOptions): string {
-  const ids = new WeakMap<object, number>();
-  let next = 0;
-  const identity = (value: object) => {
-    if (!ids.has(value)) ids.set(value, next++);
-    return `#${ids.get(value)}`;
-  };
-  return JSON.stringify(options, (_key, value: unknown) => {
-    if (typeof value === "function") return identity(value);
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      const proto = Object.getPrototypeOf(value);
-      if (proto !== Object.prototype && proto !== null) return identity(value);
-      return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)));
-    }
-    return value;
-  });
-}
-
 /** The config folder Claude Code uses in an environment. */
 function configHomeIn(env: Readonly<Record<string, string | undefined>>): string {
   const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
@@ -649,7 +647,7 @@ export class ClaudeEngine implements Engine {
     }
     const thread = new ClaudeThread(this, this.sdk, options, randomUUID(), false);
     const opening = thread.open().then(() => thread);
-    const key = optionsKey(options);
+    const key = valueKey(options);
     const timer = setTimeout(() => {
       const index = this.spares.findIndex((spare) => spare.thread === opening);
       if (index >= 0) this.spares.splice(index, 1);
@@ -774,7 +772,7 @@ export class ClaudeEngine implements Engine {
   /** A prewarmed thread opened with these options, taken off the shelf. */
   private claimSpare(options: ThreadOptions): Promise<ClaudeThread> | undefined {
     if (!this.spares.length) return undefined;
-    const key = optionsKey(options);
+    const key = valueKey(options);
     const index = this.spares.findIndex((spare) => spare.key === key);
     if (index < 0) return undefined;
     const [spare] = this.spares.splice(index, 1);
@@ -869,6 +867,12 @@ function permissionModeFor(access: Access | undefined, mode: ThreadMode | undefi
   }
 }
 
+/** Options `planChange` settles itself, and `codex`, which Claude ignores. */
+const PLANNED_APART = new Set<keyof ThreadOptions>(["model", "effort", "fastMode", "mode", "access", "outputSchema", "serviceTier", "cwd", "codex"]);
+
+/** What Stop can do here. */
+const STOP = { name: "Claude", scopes: CLAUDE_CAPABILITIES.stopScopes };
+
 /** One Claude session and the Claude Code process serving it. */
 class ClaudeThread implements Thread {
   readonly provider = "claude" as const;
@@ -897,17 +901,51 @@ class ClaudeThread implements Thread {
   private giveUp?: ReturnType<typeof setTimeout>;
   /** A prompt given up on may still run late: the turn it starts is stopped at once. */
   private abandoned = false;
+  /** Until when a turn Claude starts by itself is taken as its answer to what Stop ended: `Infinity` while that turn is still ending. */
+  private quietUntil = 0;
+  /** Such a turn is under way, interrupted and kept from the app. */
+  private hushed = false;
   /**
    * The current turn's prompt is a slash command (`/compact` and the like),
    * which Claude Code answers itself with a zero-turn result and no model output.
    */
   private localPrompt = false;
   private lastText = "";
+  /** What became of every steer this thread sent. */
+  private readonly steers: SteerLedger;
+  /**
+   * Whether the running Claude Code reports what it does with each message (`command_lifecycle`).
+   * Every version this engine accepts does; without it, steers are matched to the IDs on a result.
+   */
+  private receipts = false;
+  /** Claude has started the current turn's own prompt. */
+  private promptStarted = false;
+  /** The current turn has had a result already, and goes on with a message that was queued behind it. */
+  private followingOn = false;
+  /**
+   * A result kept back while Claude still has input for the turn: a steer that arrived too late for this
+   * reply runs straight after it. If that doesn't start in time, the turn ends with this result.
+   */
+  private earlier?: { turn: TurnHandle; result: Record<string, any>; timer: ReturnType<typeof setTimeout> };
   private expectedModel?: string;
   private prompted: boolean;
   private closed = false;
+  private model?: string;
+  private effort?: string;
+  private fastMode?: boolean;
   private access?: Access;
   private mode?: ThreadMode;
+  /** Claude's model list, from the running process. */
+  private catalogue: SDKControlInitializeResponse["models"] = [];
+  /** A new process being opened, shared by every call that needs one. */
+  private opening?: Promise<void>;
+  /** Settles when the current process's messages end, and, after a forced stop, when the old one's do. */
+  private pumping?: Promise<void>;
+  private leaving?: Promise<void>;
+  /** The options as they were when the thread opened, for `planChange`. */
+  private openedWith: ReturnType<typeof optionKeys>;
+  /** The thread's own MCP servers, which a later process has to start with too. */
+  private mcpServers?: Record<string, McpServer>;
   /** The output schema the running process was started with, as JSON; empty for none. */
   private processSchema = "";
   /** Whether the running process was started able to skip permissions, and with the tools that write turned off. */
@@ -937,8 +975,15 @@ class ClaudeThread implements Thread {
   ) {
     if (!isAbsolute(options.cwd)) throw new AgentEngineError("A thread needs an absolute cwd.");
     if (options.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", "Claude", "use fastMode instead");
+    stopSettings(options.interrupt, undefined, STOP);
     this.normalizer = new ClaudeNormalizer(id);
+    this.steers = new SteerLedger((steerId, status, turnId) => this.dispatch({ threadId: id, turnId, type: "steer.updated", steerId, status }));
+    this.openedWith = optionKeys(options);
     this.prompted = resumed;
+    this.model = options.model;
+    this.effort = options.effort;
+    this.fastMode = options.fastMode;
+    this.mcpServers = options.mcpServers;
     this.access = options.access;
     this.mode = options.mode;
     this.processSchema = options.outputSchema ? JSON.stringify(options.outputSchema) : "";
@@ -966,7 +1011,9 @@ class ClaudeThread implements Thread {
    * are in the catalogue.
    */
   async open(): Promise<void> {
+    if (this.leaving) await this.leaving;
     if (this.closed) throw new AgentEngineError("This thread is closed.");
+    const deadline = new OpenDeadline(this.options.openTimeoutMs, "Claude Code");
     const input = new InputQueue();
     const abortController = new AbortController();
     const options = this.sdkOptions(abortController);
@@ -975,22 +1022,26 @@ class ClaudeThread implements Thread {
     this.query = query;
     this.processCanBypass = options.allowDangerouslySkipPermissions === true;
     this.processReadOnly = this.access === "read-only";
+    this.receipts = false;
     let init: SDKControlInitializeResponse;
     try {
-      init = await query.initializationResult();
+      init = await deadline.race(query.initializationResult());
       const state = accountAvailability(init, this.engine.options.requireSubscription !== false, this.engine.minimumVersion);
       if (state.reason === "unsupported-version") throw new RuntimeCompatibilityError(state.message);
       if (!state.ready) throw new RuntimeAuthError(state.message);
-      this.checkModel(init);
+      this.catalogue = init.models ?? [];
+      this.checkModel();
     } catch (error) {
       input.end();
       query.close();
-      this.query = undefined;
+      if (this.query === query) this.query = undefined;
       throw error;
     }
+    // A forced stop, or close(), can have ended this process while it was being checked.
+    if (this.query !== query) throw new RuntimeConnectionError("The Claude Code process has ended.");
     this.totals = this.prompted ? undefined : {};
     this.startingTotals = this.prompted ? readUsageData(query).then((data) => data?.session?.model_usage, () => undefined) : undefined;
-    void this.pump(query);
+    this.pumping = this.pump(query);
   }
 
   run(input: TurnInput, turnOptions: TurnOptions = {}): Turn {
@@ -998,17 +1049,28 @@ class ClaudeThread implements Thread {
     const turn = this.newTurn();
     this.localPrompt = (typeof input === "string" ? input : input.text).trimStart().startsWith("/");
     this.prompting = (async () => {
+      const { model, effort, fastMode } = this;
       try {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", "Claude", "use fastMode instead");
         const schema = turnOptions.outputSchema === null ? undefined : (turnOptions.outputSchema ?? this.options.outputSchema);
         const schemaKey = schema ? JSON.stringify(schema) : "";
-        await this.applySettings(turnOptions.access ?? this.access, turnOptions.mode ?? this.mode, schemaKey);
-        const query = await this.ready();
-        if (turnOptions.model) await query.setModel(turnOptions.model);
-        const flags: Record<string, unknown> = {};
-        if (turnOptions.effort) flags.effortLevel = turnOptions.effort;
-        if (turnOptions.fastMode !== undefined) flags.fastMode = turnOptions.fastMode;
-        if (Object.keys(flags).length) await query.applyFlagSettings(flags as Parameters<Query["applyFlagSettings"]>[0]);
+        // These stick, so a process started from now on has to start with them.
+        this.model = turnOptions.model || model;
+        this.effort = turnOptions.effort || effort;
+        this.fastMode = turnOptions.fastMode ?? fastMode;
+        try {
+          await this.applySettings(turnOptions.access ?? this.access, turnOptions.mode ?? this.mode, schemaKey);
+          const query = await this.ready();
+          if (turnOptions.model) await query.setModel(turnOptions.model);
+          const flags: Record<string, unknown> = {};
+          if (turnOptions.effort) flags.effortLevel = turnOptions.effort;
+          if (turnOptions.fastMode !== undefined) flags.fastMode = turnOptions.fastMode;
+          if (Object.keys(flags).length) await query.applyFlagSettings(flags as Parameters<Query["applyFlagSettings"]>[0]);
+        } catch (error) {
+          Object.assign(this, { model, effort, fastMode });
+          throw error;
+        }
+        if (turnOptions.model) this.expectModel();
         turn.expectsOutput = Boolean(schema);
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
         this.seedPending = false;
@@ -1030,13 +1092,13 @@ class ClaudeThread implements Thread {
 
   /** Sends a turn's own prompt, once it's known what the session had used before it. */
   private async sendPrompt(turn: TurnHandle, content: SDKUserMessage["message"]["content"]): Promise<void> {
-    const waited = this.startingTotals !== undefined;
     await this.readTotals();
     // The process can die, or the thread close, while this waits. That ended the turn, so its prompt mustn't run.
     if (turn.done) return;
-    // A stop sent during the wait reached Claude with nothing to stop.
-    if (waited && this.interruptRequested) return this.finish(turn, { status: "interrupted" });
+    // A stop sent before now reached Claude with nothing to stop.
+    if (this.interruptRequested) return this.finish(turn, { status: "interrupted" });
     this.send(userMessage(content, { uuid: turn.turnId! }));
+    turn.prompt = "unknown";
   }
 
   /**
@@ -1053,11 +1115,13 @@ class ClaudeThread implements Thread {
     // A process that died, or was closed, while it was asked hasn't refused: its turn has ended.
     if (this.query !== query) throw new RuntimeConnectionError("The Claude Code process has ended.");
     if (!live) {
-      const work = this.normalizer.backgroundWork();
+      const work = this.losses();
       if (work.length) {
         const what = [...(accessChanged ? ["access level"] : []), ...(schemaChanged ? ["output schema"] : [])].join(" and ") || "mode";
+        const scheduled = work.every((item) => item.kind === "wakeup");
         throw new AgentEngineError(
-          `Claude Code has to restart to change the ${what}, which would stop its background work (${work.map((task) => task.description || task.id).join(", ")}). Wait for that to end or stop it with stopTask(), then send this again.`,
+          `Claude Code has to restart to change the ${what}, which would ${scheduled ? "cancel what it has scheduled" : "stop its background work"} (${work.map((item) => item.description || item.id).join(", ")}). `
+          + (scheduled ? "Wait for that to run, or close the thread and resume it to go without." : "Wait for that to end or stop it with stopTask(), then send this again."),
         );
       }
     }
@@ -1069,9 +1133,7 @@ class ClaudeThread implements Thread {
 
   /** Switches the running process's permissions, if it can: false when only a restart will do. */
   private async switchPermissions(query: Query, access: Access | undefined, mode: ThreadMode | undefined, accessChanged: boolean): Promise<boolean> {
-    // Skipping permissions has to be allowed at launch, and `read-only` turns tools off there.
-    if (access === "full" && !this.processCanBypass) return false;
-    if ((access === "read-only") !== this.processReadOnly) return false;
+    if (this.needsRestart(access)) return false;
     const target = (accessChanged ? this.launchPermissionMode(access, mode) : permissionModeFor(access, mode)) ?? "default";
     const answer = await query.setPermissionMode(target).catch(() => ({ mode: undefined, refused: true }));
     if (answer && "refused" in answer) return false;
@@ -1079,6 +1141,43 @@ class ClaudeThread implements Thread {
     // Claude Code chose another mode (an account without `auto`, say). Put back the one it had, as the turn may not go ahead.
     await query.setPermissionMode(this.launchPermissionMode(this.access, this.mode) ?? "default").catch(() => undefined);
     return false;
+  }
+
+  /** Whether an access level is one the running process can't switch to. */
+  private needsRestart(access: Access | undefined): boolean {
+    // Skipping permissions has to be allowed at launch, and `read-only` turns tools off there.
+    return (access === "full" && !this.processCanBypass) || (access === "read-only") !== this.processReadOnly;
+  }
+
+  /** What ending the process would lose: background work, and what it has scheduled once. */
+  private losses(): PendingWork[] {
+    return [
+      ...this.normalizer.backgroundWork().map(({ id, kind, description }) => ({ id, kind, description, lostOnClose: true })),
+      ...this.normalizer.wakeups.pending().filter((wakeup) => wakeup.lostOnClose),
+      ...this.steers.held(),
+    ];
+  }
+
+  async pendingWork(): Promise<PendingWork[]> {
+    const turn = this.activeTurn && this.current ? [{ id: this.current.turnId!, kind: "turn", description: "The running turn", lostOnClose: true }] : [];
+    return [...turn, ...this.losses(), ...this.normalizer.wakeups.pending().filter((wakeup) => !wakeup.lostOnClose)];
+  }
+
+  async planChange(options: ThreadOptions): Promise<ChangePlan> {
+    const changes: Array<[keyof ThreadOptions, ChangePlan["how"]]> = [];
+    for (const name of ["model", "effort", "fastMode"] as const) {
+      if (options[name] !== undefined && options[name] !== this[name]) changes.push([name, "live"]);
+    }
+    if (options.mode !== undefined && options.mode !== (this.mode ?? "default")) changes.push(["mode", "live"]);
+    const access = options.access ?? this.access;
+    if (access !== this.access) changes.push(["access", this.query && this.needsRestart(access) ? "restart" : "live"]);
+    if ((options.outputSchema ? JSON.stringify(options.outputSchema) : "") !== this.processSchema) changes.push(["outputSchema", this.query ? "restart" : "live"]);
+    if (options.serviceTier !== undefined) changes.push(["serviceTier", "refused"]);
+    if (options.cwd !== this.options.cwd) changes.push(["cwd", "new-thread"]);
+    for (const name of changedOptions(this.openedWith, options, PLANNED_APART)) changes.push([name, "reopen"]);
+    const plan = costliest(changes);
+    const ends = plan.how === "restart" || plan.how === "reopen";
+    return { ...plan, blockedBy: ends ? (await this.pendingWork()).filter((work) => work.lostOnClose) : [] };
   }
 
   /** An explicit Claude permission mode wins, except that plan mode is the thread's mode. One in `extra` wins over both, as at launch. */
@@ -1135,8 +1234,9 @@ class ClaudeThread implements Thread {
     return { status: "unknown", text: reply?.kind === "message" ? reply.text : "" };
   }
 
-  async interruptTurn(turnId: string): Promise<void> {
-    if (this.current && !this.current.done && this.current.turnId === turnId) await this.current.interrupt();
+  async interruptTurn(turnId: string, options?: InterruptOptions): Promise<void> {
+    stopSettings(this.options.interrupt, options, STOP);
+    if (this.current && !this.current.done && this.current.turnId === turnId) await this.current.interrupt(options);
   }
 
   async mcpStatus(): Promise<McpServerState[]> {
@@ -1235,6 +1335,8 @@ class ClaudeThread implements Thread {
 
   async setMcpServers(servers: Record<string, McpServer>): Promise<McpChangeResult> {
     const result = await (await this.ready()).setMcpServers(claudeMcpServers(servers));
+    this.mcpServers = servers;
+    this.openedWith = new Map([...this.openedWith, ...optionKeys({ cwd: this.options.cwd, mcpServers: servers })]);
     this.knowMcpServers(servers);
     return { added: result.added, removed: result.removed, errors: result.errors };
   }
@@ -1292,57 +1394,75 @@ class ClaudeThread implements Thread {
     this.closed = true;
     this.cancelRequests();
     clearTimeout(this.giveUp);
-    this.endTasks();
-    if (this.current && !this.current.done) this.finish(this.current, { status: "interrupted" });
+    this.processGone();
+    if (this.current && !this.current.done) this.finish(this.current, { status: "interrupted", unread: "dropped" });
     this.engine.forget(this);
     this.input?.end();
     this.query?.close();
     this.query = undefined;
   }
 
-  private newTurn(): TurnHandle {
-    // Each steer carries an ID so an interrupt's receipt can say whether it is still waiting.
-    const steers = new Set<string>();
+  /** A new current turn. One Claude starts for a steer it kept has that steer's ID. */
+  private newTurn(id: string = randomUUID()): TurnHandle {
     const sending = new Set<Promise<void>>();
     const turn: TurnHandle = new TurnHandle(this.id, {
       steer: async (input) => {
         if (turn.done || this.current !== turn) throw new SteerRejectedError("The turn has ended; start a new one.");
+        if (this.interruptRequested) throw new SteerRejectedError("The turn is being stopped; start a new one.");
+        // Its ID is the message's own, so Claude's receipts name it.
         const uuid = randomUUID();
-        steers.add(uuid);
+        const steer = this.steers.begin(uuid, turn.turnId!);
         const sent = (async () => {
           const content = await claudeContent(input);
           // Never ahead of the prompt it steers.
           await this.prompting;
           if (turn.done) throw new SteerRejectedError("The turn has ended; start a new one.");
           this.send(userMessage(content, { priority: "next", uuid }));
+          this.steers.accept(uuid);
         })();
         sending.add(sent);
         try {
           await sent;
+        } catch (error) {
+          this.steers.refuse(uuid);
+          throw error;
         } finally {
           sending.delete(sent);
         }
+        return steer;
       },
-      interrupt: async () => {
+      interrupt: async (options) => {
+        const { forceAfterMs, scope } = stopSettings(this.options.interrupt, options, STOP);
         if (turn.done || this.current !== turn) return;
         this.interruptRequested = true;
         const stop = async () => {
+          // A prompt that hasn't gone to Claude yet won't go now, so nothing else would end its turn.
+          const endUnsent = () => {
+            if (turn.prompt === "dropped") this.finish(turn, { status: "interrupted" });
+          };
           const query = this.query;
-          if (!query) return;
+          if (!query) return endUnsent();
           const settled = (async () => {
             // Steers sent before the interrupt reach Claude first, so its receipt lists them.
             await bounded(Promise.allSettled([...sending]).then(() => this.input?.flushed()), FLUSH_LIMIT_MS);
+            if (turn.done || this.query !== query) return;
+            // Claude spares these, as `perTaskStopAffordance` asks. They go first, as it hears of most that
+            // way while the turn still runs. One it hears of later wakes it, which `hush` is for.
+            const tasks = this.stoppedWith(scope);
+            if (tasks.length) this.quietUntil = Infinity;
+            for (const id of tasks) void Promise.resolve(query.stopTask(id)).catch(() => undefined);
             const receipt = await query.interrupt();
-            if (receipt) await this.withdraw(turn, query, receipt.still_queued, steers);
+            if (receipt) await this.withdraw(turn, query, receipt.still_queued);
+            endUnsent();
           })();
           this.hold(settled);
           await settled;
         };
         if (!this.turnRunning) this.pendingStop = stop;
-        await stop();
+        await endWithin(turn, stop(), forceAfterMs, () => this.forceEnd(turn, { status: "interrupted" }));
       },
     });
-    turn.setId(randomUUID());
+    turn.setId(id);
     this.current = turn;
     // Lets go of a finished turn: nobody may have read its events, and an idle thread would keep them all.
     void turn.result.then(() => {
@@ -1353,10 +1473,73 @@ class ClaudeThread implements Thread {
     this.pendingStop = undefined;
     this.abandoned = false;
     this.localPrompt = false;
+    this.promptStarted = false;
+    this.followingOn = false;
     this.lastText = "";
     this.normalizer.startTurn();
     this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "turn.started" });
     return turn;
+  }
+
+  /** A turn Claude starts itself: there's no message of the app's to lose. */
+  private ownTurn(id?: string): TurnHandle {
+    const turn = this.newTurn(id);
+    turn.prompt = "kept";
+    this.promptStarted = true;
+    return turn;
+  }
+
+  /**
+   * Whether `m` is part of a turn Claude started only to answer that Stop ended its background work. Such a
+   * turn is interrupted as it starts, and the app never hears of it. One of the app's own prompts sent
+   * meanwhile stays queued through that, and runs next.
+   */
+  private hush(m: Record<string, any>): boolean {
+    const ownPrompt = this.activeTurn && this.promptStarted;
+    if (!this.hushed && m.type === "system" && m.subtype === "init" && this.receipts && !ownPrompt && Date.now() < this.quietUntil) {
+      this.hushed = true;
+      void this.query?.interrupt().catch(() => undefined);
+    }
+    if (!this.hushed || m.parent_tool_use_id || m.agent_id) return false;
+    if (m.type === "result") {
+      this.hushed = false;
+      this.quietUntil = Date.now() + QUIET_MS;
+      // Its tokens aren't the next turn's.
+      this.usageSinceLastTurn(m);
+      return true;
+    }
+    return m.type === "stream_event" || m.type === "assistant" || m.type === "user" || m.subtype === "init" || m.subtype === "status";
+  }
+
+  /** Background tasks a stop reaches beyond the turn. */
+  private stoppedWith(scope: StopScope): string[] {
+    if (scope === "turn") return [];
+    return this.normalizer.backgroundWork().filter(({ kind }) => scope === "all" || kind === "subagent" || kind === "workflow").map(({ id }) => id);
+  }
+
+  /**
+   * Ends a turn Claude Code won't end, by ending the process. The next call starts a new one on the same
+   * session. `unread` steers are lost with the process, as is its background work.
+   */
+  private async forceEnd(turn: TurnHandle, outcome: { status: "interrupted" | "failed"; error?: TurnResult["error"] }): Promise<void> {
+    if (turn.done || this.current !== turn) return;
+    const work = this.normalizer.backgroundWork().map((task) => task.description || task.id);
+    this.dispatch({
+      threadId: this.id, turnId: turn.turnId!, type: "notice", kind: "warning",
+      message: `Claude Code didn't stop in time, so its process was ended${work.length ? `, and its background work with it (${work.join(", ")})` : ""}. A command it was running can carry on by itself.`,
+    });
+    const { query, input, pumping } = this;
+    this.query = undefined;
+    if (query) {
+      const leaving: Promise<void> = bounded(Promise.resolve(pumping), EXIT_LIMIT_MS).then(() => {
+        if (this.leaving === leaving) this.leaving = undefined;
+      });
+      this.leaving = leaving;
+      input?.end();
+      query.close();
+    }
+    this.processGone();
+    this.finish(turn, { ...outcome, unread: "dropped" });
   }
 
   /**
@@ -1365,19 +1548,25 @@ class ClaudeThread implements Thread {
    * prompt if Claude had not started it. Whatever cannot be taken back runs as
    * a new turn, and a warning says so.
    */
-  private async withdraw(turn: TurnHandle, query: Query, stillQueued: string[], steers: Set<string>): Promise<void> {
-    const ours = stillQueued.filter((uuid) => uuid === turn.turnId || steers.has(uuid));
-    if (!ours.length) return;
+  private async withdraw(turn: TurnHandle, query: Query, stillQueued: string[]): Promise<void> {
+    const waiting = new Set(this.steers.waiting(turn.turnId!));
+    const ours = stillQueued.filter((uuid) => uuid === turn.turnId || waiting.has(uuid));
+    if (!ours.length) return this.endEarlier(turn);
     // The SDK has the method but does not type it yet.
     const cancel = (query as unknown as { cancelAsyncMessage?: (uuid: string) => Promise<boolean> }).cancelAsyncMessage;
     let kept = 0;
     let prompt: "withdrawn" | "kept" | undefined;
     for (const uuid of ours) {
-      // Each steer is settled once, so a second interrupt does not warn about it again.
-      steers.delete(uuid);
       const cancelled = typeof cancel === "function" ? await cancel.call(query, uuid).catch(() => false) : false;
-      if (uuid === turn.turnId) prompt = cancelled ? "withdrawn" : "kept";
-      else if (!cancelled) kept++;
+      if (uuid === turn.turnId) {
+        prompt = cancelled ? "withdrawn" : "kept";
+      } else if (cancelled) {
+        this.steers.drop(uuid);
+      } else {
+        // Settled once, so a second interrupt does not warn about it again.
+        this.steers.hold(uuid);
+        kept++;
+      }
     }
     // Sent before the turn can end, so it reaches the turn as well as the thread's listeners.
     if (kept) {
@@ -1387,11 +1576,21 @@ class ClaudeThread implements Thread {
       });
     }
     // A withdrawn prompt never produces a result, so the turn ends here.
-    if (prompt === "withdrawn") this.finish(turn, { status: "interrupted" });
+    if (prompt === "withdrawn") {
+      turn.prompt = "dropped";
+      this.finish(turn, { status: "interrupted", unread: "dropped" });
+    }
     // A prompt Claude would not give back either starts soon, and the interrupt is
     // sent again when it does, or was held back and is dropped without a result.
     // The wait is bounded so a dropped prompt cannot leave the turn open.
     else if (prompt === "kept" && !this.turnRunning) this.waitForPrompt(turn, kept === 0);
+    else this.endEarlier(turn);
+  }
+
+  /** Ends a turn on the result it already had, if nothing it sent is still to be read. */
+  private endEarlier(turn: TurnHandle): void {
+    const { earlier } = this;
+    if (earlier?.turn === turn && !this.steers.waiting(turn.turnId!).length) this.endWith(turn, earlier.result);
   }
 
   /**
@@ -1405,7 +1604,7 @@ class ClaudeThread implements Thread {
     this.giveUp = setTimeout(() => {
       this.giveUp = undefined;
       if (turn.done || this.current !== turn || this.turnRunning) return;
-      this.finish(turn, { status: "interrupted" });
+      this.finish(turn, { status: "interrupted", unread: "dropped" });
       this.abandoned = stopLate;
     }, this.engine.options.interruptGraceMs ?? INTERRUPT_GRACE_MS);
     this.giveUp.unref?.();
@@ -1424,8 +1623,9 @@ class ClaudeThread implements Thread {
   /** The live query, starting a new process on the same session if the last one ended. */
   private async ready(): Promise<Query> {
     if (this.closed) throw new AgentEngineError("This thread is closed.");
-    if (!this.query) await this.open();
-    return this.query!;
+    if (!this.query || this.opening) await (this.opening ??= this.open().finally(() => (this.opening = undefined)));
+    if (!this.query) throw new RuntimeConnectionError("The Claude Code process has ended.");
+    return this.query;
   }
 
   /** Replaces the process with a new one on the same session, for settings Claude Code takes only at launch. */
@@ -1434,13 +1634,16 @@ class ClaudeThread implements Thread {
     this.query = undefined;
     this.input?.end();
     old?.close();
-    this.endTasks();
-    await this.open();
+    this.processGone();
+    await (this.opening = this.open().finally(() => (this.opening = undefined)));
   }
 
-  /** Reports the tasks and subagents that stopped with their process. */
-  private endTasks(): void {
+  /** Reports the tasks and subagents that stopped with their process, and the steers that were never read. */
+  private processGone(): void {
     for (const event of this.normalizer.processEnded(this.activeTurn ? this.current!.turnId! : "")) this.dispatch(event);
+    this.steers.processEnded("dropped");
+    this.hushed = false;
+    this.quietUntil = 0;
   }
 
   private send(message: SDKUserMessage): void {
@@ -1466,7 +1669,7 @@ class ClaudeThread implements Thread {
     this.query = undefined;
     this.input?.end();
     this.cancelRequests();
-    this.endTasks();
+    this.processGone();
     if (this.current && !this.current.done && !this.closed) {
       // The SDK throws when the process dies; that is a lost connection, not the turn's own failure.
       const lost = failure instanceof AgentEngineError
@@ -1478,10 +1681,15 @@ class ClaudeThread implements Thread {
 
   private handle(message: SDKMessage): void {
     const m = message as Record<string, any>;
+    if (m.type === "command_lifecycle") return this.receipt(String(m.command_uuid), m.state);
+    if (this.hush(m)) return;
     if (m.type === "system" && m.subtype === "init") {
-      const allowed = new Set([this.expectedModel, this.options.model, ...(this.options.fallbackModels ?? [])]);
+      if (Array.isArray(m.capabilities) && m.capabilities.includes("msg_lifecycle_v1")) this.receipts = true;
+      if (!this.receipts) this.promptStarted = true;
+      this.followOn();
+      const allowed = new Set([this.expectedModel, this.model, ...(this.options.fallbackModels ?? [])]);
       if (this.expectedModel && this.options.strictModel !== false && !allowed.has(m.model) && this.current && !this.current.done) {
-        this.failTurn(this.current, new RuntimeModelSubstitutionError(String(this.options.model), m.model, "Claude Code"));
+        this.failTurn(this.current, new RuntimeModelSubstitutionError(String(this.model), m.model, "Claude Code"));
         void this.query?.interrupt().catch(() => undefined);
       }
       const turn = this.current && !this.current.done ? this.current : undefined;
@@ -1492,7 +1700,7 @@ class ClaudeThread implements Thread {
     const mainOutput = !m.parent_tool_use_id && !m.agent_id && (m.type === "assistant" || (m.type === "stream_event" && m.event?.type === "message_start"));
     if (mainOutput && (!this.current || this.current.done)) {
       const late = this.abandoned;
-      this.newTurn();
+      this.ownTurn();
       // Most likely the prompt an interrupt gave up on, starting after all: stop it too.
       if (late) {
         this.interruptRequested = true;
@@ -1503,9 +1711,15 @@ class ClaudeThread implements Thread {
     const turn = this.current && !this.current.done ? this.current : undefined;
     if (turn && !m.parent_tool_use_id && !m.agent_id && (m.type === "assistant" || m.type === "stream_event")) {
       this.turnRunning = true;
+      if (!this.receipts) this.promptStarted = true;
+      if (this.promptStarted) turn.prompt = "kept";
+      this.followOn();
       const stop = this.pendingStop;
       this.pendingStop = undefined;
       if (stop) void stop().catch(() => undefined);
+    }
+    if (!this.receipts && (m.type === "assistant" || m.type === "result") && Array.isArray(m.user_message_uuids)) {
+      for (const uuid of m.user_message_uuids) this.steers.read(String(uuid));
     }
     for (const event of this.normalizer.normalize(message, turn?.turnId ?? "")) {
       if (event.type === "text.done" && !event.agentId) this.lastText = event.text;
@@ -1518,26 +1732,79 @@ class ClaudeThread implements Thread {
     }
     if (m.type === "result" && turn) {
       if (this.isStrayResult(m)) return;
-      // A steer Claude could not fold into this turn runs as the next one; the turn covers both.
-      // After an interrupt the turn ends here, and anything still queued runs as a new turn.
-      if (!this.interruptRequested && typeof m.queued_turn_count === "number" && m.queued_turn_count > 0) return;
-      const usage = this.usageSinceLastTurn(m);
-      if (this.interruptRequested) this.finish(turn, { status: "interrupted", usage });
-      else if (m.subtype === "success" && !m.is_error) {
-        const text = String(m.result ?? this.lastText);
-        const output = m.structured_output !== undefined ? m.structured_output : turn.expectsOutput ? parseOutput(text) : undefined;
-        this.finish(turn, { status: "completed", text, usage, ...(output !== undefined ? { output } : {}) });
-      } else {
-        const detail = m.subtype === "success" ? String(m.result ?? "") : (m.errors ?? []).filter(Boolean).join("; ") || m.subtype;
-        // Running out of the thread's own turns or budget is a limit the app set, not a runtime failure.
-        const error = m.subtype === "error_max_turns" || m.subtype === "error_max_budget_usd"
-          ? { kind: "limit" as const, message: detail }
-          : classifyClaudeError(detail, this.normalizer.assistantError, this.normalizer.lastLimit);
-        this.finish(turn, { status: "failed", usage, error });
+      this.followOn();
+      if (!this.receipts) this.promptStarted = true;
+      // A steer Claude could not fold into this reply runs straight after it, even when this result says nothing
+      // is queued: the steer can have arrived as it was written. The turn covers both. So too when the reply was
+      // to a steer kept from an earlier turn, and this turn's own prompt is still to come. After an interrupt the
+      // turn ends here, and anything still queued runs as a new turn.
+      const unread = this.receipts && (!this.promptStarted || this.steers.waiting(turn.turnId!).length > 0);
+      if (!this.interruptRequested && (unread || (typeof m.queued_turn_count === "number" && m.queued_turn_count > 0))) {
+        const timer = setTimeout(() => this.endWith(turn, m), FOLLOW_ON_LIMIT_MS);
+        timer.unref?.();
+        this.earlier = { turn, result: m, timer };
+        this.followingOn = true;
+        // Nothing is running now, so an interrupt has to be sent again once something is.
+        this.turnRunning = false;
+        return;
       }
+      this.endWith(turn, m);
     } else if (m.type === "result") {
       // The turn this answers has already ended, such as one stopped for the wrong model. Its tokens aren't the next one's.
       this.usageSinceLastTurn(m);
+    }
+  }
+
+  /** Claude is at work again, so the result it gave before isn't the turn's last. */
+  private followOn(): void {
+    clearTimeout(this.earlier?.timer);
+    this.earlier = undefined;
+  }
+
+  /** What Claude says it did with a message this thread sent: a steer, or a turn's own prompt. */
+  private receipt(uuid: string, state: unknown): void {
+    this.receipts = true;
+    const turn = this.current && !this.current.done ? this.current : undefined;
+    const gone = state === "cancelled" || state === "discarded" || state === "refused";
+    if (turn?.turnId === uuid) {
+      if (state === "started") this.promptStarted = true;
+      // Dropped before it began, so no result will come for it.
+      if (gone && !this.promptStarted) {
+        turn.prompt = "dropped";
+        if (this.interruptRequested) this.finish(turn, { status: "interrupted", unread: "dropped" });
+        else this.failTurn(turn, new AgentEngineError("Claude Code dropped the message before starting on it."));
+      }
+      return;
+    }
+    if (!this.steers.has(uuid)) return;
+    if (state === "started" || state === "completed") {
+      // One it kept from an earlier turn starts a turn of its own.
+      this.steers.read(uuid, (turn ?? this.ownTurn(uuid)).turnId);
+    } else if (gone) {
+      this.steers.drop(uuid);
+      if (turn) this.endEarlier(turn);
+    }
+  }
+
+  /** Ends a turn with one of Claude's results. */
+  private endWith(turn: TurnHandle, m: Record<string, any>): void {
+    if (turn.done) return;
+    const usage = this.usageSinceLastTurn(m);
+    // A turn that finished just as it was stopped has its whole reply.
+    const finished = m.subtype === "success" && !m.is_error && (!this.interruptRequested || (m.terminal_reason === "completed" && m.num_turns !== 0));
+    if (finished) {
+      const text = String(m.result ?? this.lastText);
+      const output = m.structured_output !== undefined ? m.structured_output : turn.expectsOutput ? parseOutput(text) : undefined;
+      this.finish(turn, { status: "completed", text, usage, ...(output !== undefined ? { output } : {}) });
+    } else if (this.interruptRequested) {
+      this.finish(turn, { status: "interrupted", usage, unread: this.receipts ? "dropped" : "unknown" });
+    } else {
+      const detail = m.subtype === "success" ? String(m.result ?? "") : (m.errors ?? []).filter(Boolean).join("; ") || m.subtype;
+      // Running out of the thread's own turns or budget is a limit the app set, not a runtime failure.
+      const error = m.subtype === "error_max_turns" || m.subtype === "error_max_budget_usd"
+        ? turnFailure("limit", detail)
+        : classifyClaudeError(detail, this.normalizer.assistantError, this.normalizer.lastLimit);
+      this.finish(turn, { status: "failed", usage, error });
     }
   }
 
@@ -1552,25 +1819,34 @@ class ClaudeThread implements Thread {
    * result after an interrupt, or one that echoes the prompt it answers.
    */
   private isStrayResult(m: Record<string, any>): boolean {
-    if (this.turnRunning || this.interruptRequested || this.localPrompt) return false;
+    if (this.turnRunning || this.followingOn || this.interruptRequested || this.localPrompt) return false;
     if (m.subtype !== "success" || m.is_error || m.num_turns !== 0) return false;
     const echoed = typeof m.user_message_uuid === "string" || (Array.isArray(m.user_message_uuids) && m.user_message_uuids.length > 0);
     return !echoed;
   }
 
-  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; text?: string; output?: unknown; usage?: TokenUsage; error?: TurnResult["error"] }): void {
+  /** Ends a turn. `unread` is what becomes of its steers Claude hasn't read: left running, Claude still runs them. */
+  private finish(turn: TurnHandle, outcome: {
+    status: TurnResult["status"]; text?: string; output?: unknown; usage?: TokenUsage; error?: TurnResult["error"]; unread?: SteerOutcome;
+  }): void {
     if (turn.done) return;
+    if (this.quietUntil === Infinity) this.quietUntil = Date.now() + QUIET_MS;
     if (turn === this.current) {
       this.pendingStop = undefined;
       clearTimeout(this.giveUp);
       this.giveUp = undefined;
+      this.followOn();
+      // Claude saves a prompt as it starts on it, so one it started is kept unless the process died with it.
+      if (turn.prompt === "unknown" && this.promptStarted && this.query) turn.prompt = "kept";
     }
+    this.steers.endOfTurn(turn.turnId!, outcome.unread ?? (this.receipts ? "held" : "unknown"));
     const base = { threadId: this.id, turnId: turn.turnId! };
+    const ending = { threadState: "reusable" as const, prompt: turn.prompt };
     const usage = outcome.usage ? { usage: outcome.usage } : {};
     const output = outcome.output !== undefined ? { output: outcome.output } : {};
     const event: AgentEvent = outcome.status === "failed"
-      ? { ...base, type: "turn.failed", error: outcome.error ?? { kind: "other", message: "The Claude turn failed." }, ...usage }
-      : { ...base, type: "turn.completed", status: outcome.status, text: outcome.text ?? (outcome.status === "interrupted" ? this.lastText : ""), ...output, ...usage };
+      ? { ...base, type: "turn.failed", error: outcome.error ?? turnFailure("other", "The Claude turn failed."), ...usage, ...ending }
+      : { ...base, type: "turn.completed", status: outcome.status, text: outcome.text ?? (outcome.status === "interrupted" ? this.lastText : ""), ...output, ...usage, ...ending };
     this.dispatch(event);
     this.cancelRequests();
     this.last = { turnId: base.turnId, status: outcome.status, text: event.type === "turn.completed" ? event.text : "" };
@@ -1580,6 +1856,7 @@ class ClaudeThread implements Thread {
       text: event.type === "turn.completed" ? event.text : "",
       ...output,
       ...usage,
+      ...ending,
       ...(outcome.error ? { error: outcome.error } : {}),
     });
   }
@@ -1597,15 +1874,25 @@ class ClaudeThread implements Thread {
   }
 
   /** Requires the model and effort to be in the catalogue, so a typo fails before the turn. */
-  private checkModel(init: SDKControlInitializeResponse): void {
-    const { model, effort } = this.options;
+  private checkModel(): void {
+    const { model, effort } = this;
     if (!model || this.options.strictModel === false) return;
-    const row = init.models.find((entry) => entry.value === model || entry.resolvedModel === model);
+    const row = this.modelRow();
     if (!row) throw new RuntimeModelUnavailableError(`Claude does not offer ${model}.`);
     if (effort && row.supportedEffortLevels && !row.supportedEffortLevels.includes(effort as never)) {
       throw new RuntimeModelUnavailableError(`Claude does not offer ${model} with ${effort} effort.`);
     }
-    this.expectedModel = row.resolvedModel ?? row.value;
+    this.expectModel();
+  }
+
+  private modelRow() {
+    return this.catalogue.find((entry) => entry.value === this.model || entry.resolvedModel === this.model);
+  }
+
+  /** The model Claude Code should say it's using: the current one's full name, when the catalogue has it. */
+  private expectModel(): void {
+    const row = this.modelRow();
+    this.expectedModel = row && (row.resolvedModel ?? row.value);
   }
 
   /** SDK options for this thread: neutral settings first, Claude-specific overrides after. */
@@ -1614,7 +1901,7 @@ class ClaudeThread implements Thread {
     const claude = options.claude ?? {};
     const access = this.access;
     const settings: Record<string, unknown> = {};
-    if (options.fastMode !== undefined) settings.fastMode = options.fastMode;
+    if (this.fastMode !== undefined) settings.fastMode = this.fastMode;
     const permissionMode = this.launchPermissionMode(access, this.mode);
     const disallowed = [...(access === "read-only" ? WRITE_TOOLS : []), ...(claude.disallowedTools ?? [])];
     const limits = options.limits ?? {};
@@ -1628,13 +1915,15 @@ class ClaudeThread implements Thread {
       includeHookEvents: true,
       forwardSubagentText: claude.forwardSubagentText ?? true,
       ...(options.progressSummaries ? { agentProgressSummaries: true } : {}),
-      ...(options.model ? { model: options.model } : {}),
-      ...(options.effort ? { effort: options.effort as Options["effort"] } : {}),
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.effort ? { effort: this.effort as Options["effort"] } : {}),
+      // So that Stop ends only what its `scope` says; without it, Claude stops background subagents too.
+      perTaskStopAffordance: true,
       systemPrompt: claude.systemPrompt ?? { type: "preset", preset: "claude_code", ...(options.instructions ? { append: options.instructions } : {}) },
       ...(permissionMode ? { permissionMode } : {}),
       // Bypass needs the launch flag even while plan mode is on, so leaving plan mode can return to it.
       ...(access === "full" || permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-      ...(options.mcpServers ? { mcpServers: claudeMcpServers(options.mcpServers) } : {}),
+      ...(this.mcpServers ? { mcpServers: claudeMcpServers(this.mcpServers) } : {}),
       ...(Object.keys(settings).length ? { settings } : {}),
       // Named because the SDK's default will change to one that Claude Code before 2.1.327 can't start with.
       settingsDelivery: "argv",
@@ -1644,7 +1933,6 @@ class ClaudeThread implements Thread {
       ...(disallowed.length ? { disallowedTools: disallowed } : {}),
       ...(claude.strictMcpConfig !== undefined ? { strictMcpConfig: claude.strictMcpConfig } : {}),
       ...(claude.skills !== undefined ? { skills: claude.skills } : {}),
-      ...(claude.hooks ? { hooks: claude.hooks as Options["hooks"] } : {}),
       ...(claude.plugins ? { plugins: claude.plugins } : {}),
       ...((claude.executable ?? this.engine.options.executable) ? { pathToClaudeCodeExecutable: claude.executable ?? this.engine.options.executable } : {}),
       // `extra` can also start a different Claude Code, and it's merged after this.
@@ -1667,7 +1955,17 @@ class ClaudeThread implements Thread {
       ...(this.prompted ? { resume: this.id } : { sessionId: this.id }),
       ...(this.resumeAt ? { resumeSessionAt: this.resumeAt.at, ...(this.resumeAt.dropsTurn ? { resumeDropsTurn: this.resumeAt.dropsTurn } : {}) } : {}),
       ...(claude.extra ?? {}),
+      hooks: this.withWakeupHook((claude.extra?.hooks ?? claude.hooks) as Record<string, unknown[]> | undefined),
     } as Options;
+  }
+
+  /** The app's hooks and one of our own: Claude lists what it has scheduled only to a `Stop` hook. */
+  private withWakeupHook(hooks: Record<string, unknown[]> = {}): Options["hooks"] {
+    const listen = async (input: { session_crons?: unknown }) => {
+      this.normalizer.wakeups.list(input.session_crons);
+      return {};
+    };
+    return { ...hooks, Stop: [...(hooks.Stop ?? []), { hooks: [listen] }] } as Options["hooks"];
   }
 
   /** Permission prompts and AskUserQuestion, surfaced as `request` events. */

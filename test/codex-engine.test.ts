@@ -301,9 +301,9 @@ test("steer adds input to the running turn; after the turn ends it is rejected",
   const thread = await engine.startThread({ cwd: "/tmp" });
   const turn = thread.run("Start");
   await turn.id;
-  await turn.steer("Also do this");
+  const { id } = await turn.steer("Also do this");
   const steer = children[0].requests("turn/steer")[0];
-  assert.deepEqual(steer, { threadId: THREAD, input: [{ type: "text", text: "Also do this", text_elements: [] }], expectedTurnId: "turn-1" });
+  assert.deepEqual(steer, { threadId: THREAD, input: [{ type: "text", text: "Also do this", text_elements: [] }], expectedTurnId: "turn-1", clientUserMessageId: id });
   children[0].notify("turn/completed", { threadId: THREAD, turn: { id: "turn-1", status: "completed", items: [], error: null } });
   await turn.result;
   await assert.rejects(turn.steer("late"), SteerRejectedError);
@@ -325,6 +325,7 @@ test("interrupt ends the turn as interrupted", async () => {
   const engine = new CodexEngine({ spawnProcess: spawn });
   const thread = await engine.startThread({ cwd: "/tmp" });
   const turn = thread.run("Long task");
+  await turn.id;
   await turn.interrupt();
   const result = await turn.result;
   assert.equal(result.status, "interrupted");
@@ -512,6 +513,7 @@ test("interrupt() on a turn that failed to start resolves without asking Codex t
   const thread = await engine.startThread({ cwd: "/tmp" });
   const turn = thread.run("Hi");
   // Asked to stop while turn/start is still pending, as an app's Stop button can.
+  await until(() => children[0].requests("turn/start").length === 1);
   const stopping = turn.interrupt();
   assert.equal((await turn.result).status, "failed");
   await assert.doesNotReject(stopping);

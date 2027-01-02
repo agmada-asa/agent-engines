@@ -159,7 +159,7 @@ try {
     // turn.result never rejects: check status instead of using try/catch.
     const result = await running.result;
     running = undefined;
-    if (result.status === "failed") console.error(`\n${result.error?.kind}: ${result.error?.message}`);
+    if (result.status === "failed") console.error(`\n${result.error?.kind}: ${result.error?.message}${result.error?.retryable ? " It may work if you send it again." : ""}`);
     if (result.status === "interrupted") console.error("\n(stopped)");
     if (closed) break;
   }

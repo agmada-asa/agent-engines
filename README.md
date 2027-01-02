@@ -25,7 +25,7 @@ for await (const event of turn) {
 
 ## What you get
 
-- **Threads and turns.** Start, resume, fork and rewind conversations. Steer or interrupt a turn while it runs.
+- **Threads and turns.** Start, resume, fork and rewind conversations. Steer a turn and hear when the agent reads it. Stop one, and it ends even if the runtime is stuck.
 - **One event stream.** Text, reasoning, tool calls, file diffs, plans, subagents and usage all arrive in the same shape.
 - **Approvals as events.** Permission requests and questions from the agent reach your code to answer however you like.
 - **Plan mode, structured output and code review**, wherever the runtime supports them.

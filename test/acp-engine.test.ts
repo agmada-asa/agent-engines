@@ -456,10 +456,12 @@ test("interrupt() sends session/cancel, and the agent's cancelled answer ends th
   const thread = await engine.startThread({ cwd: CWD });
   const turn = thread.run("Take your time");
   await until(() => agent().requests("session/prompt").length === 1);
-  await turn.interrupt();
+  const stopping = turn.interrupt();
   await until(() => agent().notifications("session/cancel").length === 1);
   assert.deepEqual(agent().notifications("session/cancel"), [{ sessionId: "sess-1" }]);
+  assert.equal(thread.activeTurn, turn, "a stop waits for the agent's answer");
   release({ stopReason: "cancelled" });
+  await stopping;
   const result = await turn.result;
   assert.equal(result.status, "interrupted");
   await engine.close();
@@ -478,10 +480,10 @@ test("interrupt() closes a running tool call", async () => {
   thread.subscribe((event) => seen.push(event));
   const turn = thread.run("Build it");
   await until(() => seen.some((event) => event.type === "tool.started"));
-  await turn.interrupt();
+  const stopping = turn.interrupt();
   await until(() => agent().notifications("session/cancel").length === 1);
   release({ stopReason: "cancelled" });
-  await turn.result;
+  await stopping;
   assert.ok(seen.some((event) => event.type === "tool.completed" && event.itemId === "run-1"), "no tool.completed for the unfinished tool call");
   await engine.close();
 });
