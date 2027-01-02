@@ -74,12 +74,12 @@ if (status === "failed" && error?.retryable) retryLater(prompt === "kept" ? "Car
 `thread.pendingWork()` lists what's still going on a thread: a running turn, a `held` steer, background commands, subagents, and what the agent has scheduled for itself. An empty list means closing is safe. It makes no model call. Each entry has:
 
 - `kind`: `turn`, `steer`, `wakeup`, `goal`, or a task's kind, such as `shell` or `subagent`
-- `lostOnClose`: whether closing the thread loses it. It's `false` for a Codex goal and Claude's repeating schedules, which wait for the thread to be opened again, and for Codex's commands and subagents, which carry on without it
+- `lostOnClose`: whether closing the thread loses it. It's `false` for a Codex goal and Claude's repeating schedules, which wait for the thread to be opened again, and for Codex's subagents and their commands, which carry on without it
 - `due`: when a `wakeup` runs next, if the runtime says
 
 Claude says what it has scheduled when it finishes a turn. So on a resumed thread, a repeating schedule shows only after its first turn.
 
-Background work on Codex runs in the app-server that all its threads share. It survives `thread.close()`, and resuming the thread with the same options. Resuming it with other options ends the thread's own commands, but not its subagents. Everything ends when the engine closes. ACP agents can't say what they have running, so `pendingWork()` throws `UnsupportedFeatureError` there.
+Background work on Codex runs in the app-server that all its threads share. Codex ends a closed thread's own commands when it unloads the thread: after 1 minute on Codex 0.180 and 30 on 0.164, or at once if you resume it with other options. Its subagents and their commands carry on until the engine closes. ACP agents can't say what they have running, so `pendingWork()` throws `UnsupportedFeatureError` there.
 
 ## Changing a thread's options
 
@@ -103,7 +103,7 @@ if (how === "reopen" && !blockedBy.length) {
 | `new-thread` | The runtime can't change it on a saved thread. Start one with `seed: await thread.export()` |
 | `refused` | The runtime can't do it at all |
 
-`because` names the options that decided it, and `blockedBy` lists the work the change would end, which on Codex includes commands that only closing the thread wouldn't. What usually decides it:
+`because` names the options that decided it, and `blockedBy` lists the work the change would end. What usually decides it:
 
 | Option | Codex | Claude | ACP |
 | --- | --- | --- | --- |

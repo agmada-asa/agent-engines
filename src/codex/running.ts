@@ -76,6 +76,14 @@ export async function runningWork(client: CodexClient, normalizer: CodexNormaliz
   };
 }
 
+/**
+ * Asks Codex to stop a turn. It answers only once the turn has ended, so one that won't stop never gets an
+ * answer, and that mustn't end an app-server other threads are using.
+ */
+export async function interruptRequest(client: CodexClient, threadId: string, turnId: string): Promise<void> {
+  await client.request("turn/interrupt", { threadId, turnId }, { keepOpen: () => true });
+}
+
 /** Interrupts a subagent's turn, if one is running. */
 export async function stopSubagent(client: CodexClient, normalizer: CodexNormalizer, id: string): Promise<void> {
   let turnId = normalizer.runningSubagents.get(id);
@@ -83,7 +91,7 @@ export async function stopSubagent(client: CodexClient, normalizer: CodexNormali
     const newest = await client.request<ThreadTurnsListResponse>("thread/turns/list", { threadId: id, sortDirection: "desc", limit: 1, itemsView: "notLoaded" });
     turnId = newest.data.find((turn) => turn.status === "inProgress")?.id;
   }
-  if (turnId) await client.request("turn/interrupt", { threadId: id, turnId });
+  if (turnId) await interruptRequest(client, id, turnId);
 }
 
 /** Ends one command in a background terminal. */

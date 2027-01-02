@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CodexEngine } from "../src/codex/engine.ts";
+import { CodexEngine, type CodexEngineOptions } from "../src/codex/engine.ts";
 import { AgentEngineError, RuntimeConnectionError, SteerRejectedError, ThreadInUseError, UnsupportedFeatureError } from "../src/errors.ts";
 import type { AgentEvent, ChangePlan, Thread, ThreadOptions, TurnResult } from "../src/types.ts";
 import { FakeAppServer, NO_REPLY, fakeSpawner, until } from "./fake-app-server.ts";
@@ -23,7 +23,7 @@ const UNLOADED = new Error("thread not found: t1");
  * An engine on a fake app-server that runs any number of threads. A turn starts and then waits: the
  * test reads and ends it. `frozen` stops every answer, as a stuck process does.
  */
-function rig(extra: Record<string, Handler> = {}) {
+function rig(extra: Record<string, Handler> = {}, options: Partial<CodexEngineOptions> = {}) {
   let threads = 0;
   let turns = 0;
   const state = { frozen: false };
@@ -51,7 +51,7 @@ function rig(extra: Record<string, Handler> = {}) {
     get: (target, method: string): Handler => (params, server) => (state.frozen && server === children[0] ? NO_REPLY : (target[method] ?? (() => ({})))(params, server)),
   });
   const { spawn, children } = fakeSpawner(handlers);
-  const engine = new CodexEngine({ spawnProcess: spawn });
+  const engine = new CodexEngine({ spawnProcess: spawn, ...options });
   return { engine, children, state, server: () => children[0]! };
 }
 
@@ -315,6 +315,65 @@ test("a process that no longer answers is replaced even with another thread busy
   assert.deepEqual(ending(await turn.result), { status: "interrupted", threadState: "reusable", prompt: "unknown" });
   const lost = await other.result;
   assert.deepEqual([lost.status, lost.error?.kind, lost.error?.retryable, lost.threadState], ["failed", "connection", true, "reusable"]);
+  await engine.close();
+});
+
+test("a Stop Codex never answers doesn't end a process other threads use, or one the app chose to wait for", async () => {
+  const { engine, server, children } = rig({ "turn/interrupt": () => NO_REPLY }, { requestTimeoutMs: 30 });
+  const [stuck, busy] = [await engine.startThread({ cwd: CWD }), await engine.startThread({ cwd: CWD })];
+  const other = busy.run("Long job");
+  await other.id;
+  const turn = stuck.run("Start");
+  await turn.id;
+  await turn.interrupt({ forceAfterMs: 5 });
+  assert.equal((await turn.result).threadState, "broken");
+  let over = false;
+  const waiting = other.interrupt({ forceAfterMs: Infinity }).then(() => (over = true));
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual([children.length, children[0]!.exited, over, busy.activeTurn === other], [1, false, false, true]);
+  end(server(), "t2", await other.id, "interrupted");
+  await waiting;
+  assert.equal((await other.result).status, "interrupted");
+  await engine.close();
+});
+
+test("another handle on the stuck thread isn't another thread that's busy", async () => {
+  const { engine, children } = rig({ "turn/interrupt": () => ({}) });
+  const thread = await engine.startThread({ cwd: CWD });
+  const second = await engine.resumeThread(thread.id, { cwd: CWD });
+  const turn = thread.run("Start");
+  await turn.id;
+  await until(() => second.activeTurn !== undefined);
+  await turn.interrupt({ forceAfterMs: 5 });
+  assert.equal((await turn.result).threadState, "reusable");
+  assert.equal(children[0]!.exited, true);
+  assert.equal(second.activeTurn, undefined);
+  await engine.close();
+});
+
+test("a turn after one that was stopped while Codex was changing the mode still gets its own", async () => {
+  let answer: (() => void) | undefined;
+  const { engine, server } = rig({
+    "thread/settings/update": (params, fake) => {
+      if (params.collaborationMode.mode === "default") return {};
+      const { id } = fake.received.at(-1);
+      answer = () => fake.raw(`${JSON.stringify({ id, result: {} })}\n`);
+      return NO_REPLY;
+    },
+  });
+  const thread = await engine.startThread({ cwd: CWD });
+  const first = thread.run("Hi", { mode: "default" });
+  end(server(), "t1", await first.id);
+  await first.result;
+  const turn = thread.run("Plan it", { mode: "plan" });
+  await until(() => answer !== undefined);
+  await turn.interrupt();
+  const next = thread.run("Do it", { mode: "default" });
+  await next.id;
+  answer!();
+  assert.deepEqual(server().requests("thread/settings/update").map(({ collaborationMode }) => collaborationMode.mode), ["default", "plan", "default"]);
+  end(server(), "t1", await next.id);
+  await next.result;
   await engine.close();
 });
 
@@ -599,7 +658,7 @@ test("tasks() and pendingWork() have the thread's and its subagents' commands, r
   ]);
   await start(thread);
   assert.deepEqual((await thread.pendingWork()).map(({ id, kind, lostOnClose }) => [id, kind, lostOnClose]), [
-    ["turn-1", "turn", true], ["p-now", "shell", false], ["p-old", "shell", false], ["p-child", "shell", false], ["p-idle", "shell", false],
+    ["turn-1", "turn", true], ["p-now", "shell", true], ["p-old", "shell", true], ["p-child", "shell", false], ["p-idle", "shell", false],
     ["child-1", "subagent", false], ["goal", "goal", false],
   ]);
   await engine.close();

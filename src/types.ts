@@ -886,7 +886,7 @@ export interface PendingWork {
   due?: Date;
   /**
    * Closing the thread loses it. False for what waits until the thread is next open (a goal, a repeating
-   * schedule), and for Codex's commands and subagents, which carry on until the engine closes.
+   * schedule), and for Codex's subagents and their commands, which carry on until the engine closes.
    */
   lostOnClose: boolean;
 }

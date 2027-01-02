@@ -141,6 +141,33 @@ test("a turn stopped before its prompt went out ends at once, keeps the seed for
   await engine.close();
 });
 
+test("a stopped turn's settings don't reach the turn after it", async () => {
+  const gate = later();
+  const { prompt } = held();
+  const { engine, agent } = rig({
+    "session/prompt": prompt,
+    "session/set_config_option": async (params, fake) => {
+      if (params.value === "model-b") await gate.promise;
+      return { configOptions: fake.session("sess-1").configOptions };
+    },
+  });
+  const thread = await engine.startThread({ cwd: CWD });
+  const events = record(thread);
+  const turn = thread.run("One", { model: "model-b", effort: "high", mode: "plan", access: "full" });
+  await until(() => agent().requests("session/set_config_option").length === 1);
+  await turn.interrupt();
+  thread.run("Two", { access: "ask" });
+  await wait(10);
+  gate.resolve();
+  await until(() => agent().requests("session/prompt").length === 1);
+  await wait(10);
+  assert.deepEqual(agent().requests("session/set_config_option").map(({ value }) => value), ["model-b"]);
+  assert.deepEqual(agent().requests("session/set_mode"), []);
+  void agent().ask("session/request_permission", { sessionId: "sess-1", toolCall: { toolCallId: "c", kind: "execute", title: "ls" }, options: [{ optionId: "yes", name: "Yes", kind: "allow_once" }] });
+  await until(() => events.some((event) => event.type === "request"));
+  await engine.close();
+});
+
 test("the ending says what became of the prompt", async () => {
   const answered = rig();
   assert.deepEqual(ending(await (await answered.engine.startThread({ cwd: CWD })).run("Hi").result), { status: "completed", threadState: "reusable", prompt: "kept" });

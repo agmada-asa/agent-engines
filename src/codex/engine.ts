@@ -95,7 +95,7 @@ import {
   type SpawnCodexProcess,
 } from "./client.ts";
 import { CodexNormalizer, codexGoal, codexRequest, codexTool, fileChanges, type PendingCodexRequest } from "./normalize.ts";
-import { runningWork, stopAround, stopSubagent, stopTerminal, subagentThreads } from "./running.ts";
+import { interruptRequest, runningWork, stopAround, stopSubagent, stopTerminal, subagentThreads } from "./running.ts";
 import type { FuzzyFileSearchResponse } from "./protocol/FuzzyFileSearchResponse.ts";
 import type { ConfigReadResponse } from "./protocol/v2/ConfigReadResponse.ts";
 import type { GetAccountRateLimitsResponse } from "./protocol/v2/GetAccountRateLimitsResponse.ts";
@@ -832,7 +832,8 @@ export class CodexEngine implements Engine {
    * answers, and another thread is busy on it. The other threads would lose their turns with it.
    */
   async neededBeyond(thread: CodexThread, client: CodexClient): Promise<boolean> {
-    const others = [...this.threads].filter((other) => other !== thread);
+    // Another handle on the same thread shows the same turn.
+    const others = [...this.threads].filter((other) => other.id !== thread.id);
     const busy = async () => {
       if (this.openings > 0 || others.some((other) => other.activeTurn)) return true;
       // One at a time: an app can have hundreds of threads open, and one yes is enough.
@@ -1572,23 +1573,12 @@ class CodexThread implements Thread {
   }
 
   async pendingWork(): Promise<PendingWork[]> {
-    return (await this.stillGoing()).pending;
-  }
-
-  /**
-   * `pendingWork()`, and the part of it that reopening the thread with other options ends. Commands and
-   * subagents belong to the app-server, so they carry on without the thread. But Codex loads a thread again
-   * to give it other options, and that ends the commands the thread itself had running.
-   */
-  private async stillGoing(): Promise<{ pending: PendingWork[]; endedByReopening: PendingWork[] }> {
     const pending: PendingWork[] = [];
-    const endedByReopening: PendingWork[] = [];
     if (this.activeTurn) pending.push({ id: this.current?.turnId ?? "", kind: "turn", description: "The running turn", lostOnClose: true });
     else if (this.stuck) pending.push({ id: this.stuck.turnId ?? "", kind: "turn", description: "A turn Codex hasn't let go of since it was stopped by force", lostOnClose: true });
-    endedByReopening.push(...pending);
     const { loadedOn: client } = this;
     // A thread that isn't loaded has nothing running, and looking would start Codex.
-    if (!client || client.isClosed) return { pending, endedByReopening };
+    if (!client || client.isClosed) return pending;
     try {
       const [{ subagents, terminals }, goal] = await Promise.all([
         runningWork(client, this.normalizer),
@@ -1598,18 +1588,18 @@ class CodexThread implements Thread {
           throw error;
         }),
       ]);
-      for (const terminal of terminals) {
-        const shell: PendingWork = { id: terminal.processId, kind: "shell", description: terminal.command, lostOnClose: false };
-        pending.push(shell);
-        if (terminal.threadId === this.id) endedByReopening.push(shell);
-      }
-      pending.push(...subagents.map(({ id, description }) => ({ id, kind: "subagent", description, lostOnClose: false })));
+      pending.push(
+        // Codex unloads a closed thread after a while, or at once to reopen it with other options, and ends its
+        // commands. Its subagents are threads of their own, which closing this one leaves running.
+        ...terminals.map((terminal) => ({ id: terminal.processId, kind: "shell", description: terminal.command, lostOnClose: terminal.threadId === this.id })),
+        ...subagents.map(({ id, description }) => ({ id, kind: "subagent", description, lostOnClose: false })),
+      );
       const current = codexGoal(goal as unknown as Record<string, unknown> | undefined);
       if (current?.status === "active") pending.push({ id: "goal", kind: "goal", description: current.objective, lostOnClose: false });
     } catch (error) {
       if (!isUnloaded(error)) throw error;
     }
-    return { pending, endedByReopening };
+    return pending;
   }
 
   /**
@@ -1640,7 +1630,7 @@ class CodexThread implements Thread {
     if (codex.length) changes.push(["codex", codex.some((name) => AT_CREATION.has(name)) ? "new-thread" : "reopen"]);
     for (const name of changedOptions(this.openedWith, options, PLANNED_APART)) changes.push([name, "reopen"]);
     const plan = costliest(changes);
-    return { ...plan, blockedBy: plan.how === "reopen" ? (await this.stillGoing()).endedByReopening : [] };
+    return { ...plan, blockedBy: plan.how === "reopen" ? (await this.pendingWork()).filter((work) => work.lostOnClose) : [] };
   }
 
   async setMcpServers(_servers: ThreadOptions["mcpServers"]): Promise<McpChangeResult> {
@@ -1732,7 +1722,8 @@ class CodexThread implements Thread {
     const { loadedOn: client } = this;
     if (!client || client.isClosed) return;
     await Promise.allSettled([
-      running?.turnId ? this.stopUnseen(client, running.turnId) : undefined,
+      // A turn that won't stop gives no answer, and closing can't wait for it.
+      running?.turnId ? bounded(this.stopUnseen(client, running.turnId), REACH_LIMIT_MS) : undefined,
       client.request("thread/unsubscribe", { threadId: this.id }),
     ]);
   }
@@ -1740,7 +1731,7 @@ class CodexThread implements Thread {
   /** Stops a turn the app was already told is over, so it doesn't carry on in an app-server that stays up. */
   private async stopUnseen(client: CodexClient, turnId: string): Promise<void> {
     for (let tried = 1; tried <= STOP_TRIES; tried += 1) {
-      const stopped = await client.request("turn/interrupt", { threadId: this.id, turnId }).then(() => true, (error: unknown) => !isNotRunning(error));
+      const stopped = await interruptRequest(client, this.id, turnId).then(() => true, (error: unknown) => !isNotRunning(error));
       if (stopped || this.startedTurn === turnId) return;
       await new Promise((resolve) => setTimeout(resolve, STOP_RETRY_MS));
     }
@@ -1797,7 +1788,7 @@ class CodexThread implements Thread {
   private adoptStuck(turnId: string): void {
     if (!this.stuck || !turnId) return;
     this.stuck.turnId = turnId;
-    void this.loadedOn?.request("turn/interrupt", { threadId: this.id, turnId }).catch(() => undefined);
+    if (this.loadedOn) void interruptRequest(this.loadedOn, this.id, turnId).catch(() => undefined);
   }
 
   /** Starts or stops the wait for the end of a turn whose thread Codex calls idle. */
@@ -1999,12 +1990,16 @@ class CodexThread implements Thread {
       }, async (client) => {
         // Codex takes a mode as a thread setting, not per turn; with no instructions given it uses its own for the mode.
         if (this.mode && this.mode !== this.appliedMode && this.model) {
+          // Set before Codex answers, so a turn sent after this one was stopped can tell it has to change back.
+          this.appliedMode = this.mode;
           const settings: ThreadSettingsUpdateParams = {
             threadId: this.id,
             collaborationMode: { mode: this.mode, settings: { model: this.model, reasoning_effort: (effort ?? null) as TurnStartParams["effort"] & {}, developer_instructions: null } },
           };
-          await client.request("thread/settings/update", settings);
-          this.appliedMode = this.mode;
+          await client.request("thread/settings/update", settings).catch((error: unknown) => {
+            this.appliedMode = undefined;
+            throw error;
+          });
         }
         tree = await this.snapshot();
       });
@@ -2082,9 +2077,11 @@ class CodexThread implements Thread {
   private async stopTurnItself(client: CodexClient, turnId: string, turn: TurnHandle | undefined): Promise<void> {
     for (let tried = 1; ; tried += 1) {
       try {
-        await client.request("turn/interrupt", { threadId: this.id, turnId });
+        await interruptRequest(client, this.id, turnId);
         return;
       } catch (error) {
+        // No answer yet isn't a refusal: Codex has been asked, and the turn's end is still to come.
+        if (turn && error instanceof RuntimeConnectionError && !client.isClosed) return;
         if (!isNotRunning(error)) throw error;
       }
       if (!turn || turn.done) return;

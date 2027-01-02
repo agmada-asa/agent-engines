@@ -815,6 +815,8 @@ class AcpThread implements Thread {
   }
 
   private loadedOnce = false;
+  /** Settles once the newest turn has sent its prompt, or never will. */
+  private preparing?: Promise<void>;
 
   /** The agent's models, from the session's model option. */
   models(): ModelInfo[] {
@@ -840,10 +842,16 @@ class AcpThread implements Thread {
     if (turnOptions.outputSchema) throw new UnsupportedFeatureError("return structured output", this.engine.name);
     const text = typeof input === "string" ? input : input.text;
     const turn = this.newTurn(text);
+    // A turn stopped while its settings were on their way has ended, but they can still arrive.
+    const earlier = this.preparing;
+    let prepared!: () => void;
+    this.preparing = new Promise((resolve) => (prepared = resolve));
     void (async () => {
       // A turn can take several prompts (an answer in the user's own words is one), each with its own count.
       let usage: TokenUsage | undefined;
       try {
+        await earlier;
+        if (turn.done) return;
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", this.engine.name);
         if (this.stuck) {
           const error = { ...turnFailure("other", stillHeld(this.engine.name)), retryable: true };
@@ -854,16 +862,13 @@ class AcpThread implements Thread {
         if (turn.done) return;
         // Reloading the session after the agent restarted replaced the normalizer; this turn starts on the new one.
         if (this.normalizer.turnId !== turn.turnId) this.normalizer.startTurn(turn.turnId!, text);
-        const { model, effort, mode } = turnOptions;
-        if (model) await this.setOption("model", model);
-        if (effort) await this.setOption("thought_level", effort);
-        if (mode) await this.setMode(mode);
-        // Only once the agent has taken them, as reopening with one it refuses would fail every time.
-        Object.assign(this.chosen, model && { model }, effort && { effort }, mode && { mode });
+        await this.choose(turn, turnOptions);
+        if (turn.done) return;
         if (turnOptions.access) this.access = turnOptions.access;
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
         let prompt = await this.promptBlocks(prefixInput(input, preamble));
         if (turn.done) return;
+        prepared();
         this.seedPending = false;
         turn.prompt = "unknown";
         for (;;) {
@@ -884,11 +889,31 @@ class AcpThread implements Thread {
       } catch (error) {
         this.failTurn(turn, error, usage);
       } finally {
+        prepared();
         // The agent has answered the turn it was still holding, so the session is free again.
         if (this.stuck === turn) this.letGo();
       }
     })();
     return turn;
+  }
+
+  /**
+   * Gives the agent a turn's settings, and none after the turn has been stopped. Each is kept only once the
+   * agent has taken it, as reopening with one it refuses would fail every time.
+   */
+  private async choose(turn: TurnHandle, { model, effort, mode }: TurnOptions): Promise<void> {
+    if (model) {
+      await this.setOption("model", model);
+      this.chosen.model = model;
+    }
+    if (effort && !turn.done) {
+      await this.setOption("thought_level", effort);
+      this.chosen.effort = effort;
+    }
+    if (mode && !turn.done) {
+      await this.setMode(mode);
+      this.chosen.mode = mode;
+    }
   }
 
   private letGo(): void {

@@ -6,7 +6,7 @@ description: Which processes each runtime starts, how a failed turn reports why,
 
 ## How runtimes run
 
-- **One Codex child per engine.** All Codex threads share one `codex app-server`. If it exits, running turns fail with a `connection` error, and the next call starts a new one and resumes the thread. It keeps a thread's background commands, and its hold on the thread, until the engine closes. `engine.close()` waits for it to be gone, so another engine can then open the thread.
+- **One Codex child per engine.** All Codex threads share one `codex app-server`. If it exits, running turns fail with a `connection` error, and the next call starts a new one and resumes the thread. It keeps a closed thread's background commands, and its hold on the thread, until it [unloads the thread](/guide/steer-and-stop#before-closing-a-thread) or the engine closes. `engine.close()` waits for it to be gone, so another engine can then open the thread.
 - **One Claude Code process per thread.** It stays up while the thread is open, so close threads you're not using.
 - **One ACP agent process per engine**, shared by its threads, like Codex.
 - **Agents are children of your process.** If your process exits, running turns stop. Resume the thread, check `lastTurn()` and send again.

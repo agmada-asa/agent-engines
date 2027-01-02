@@ -1051,7 +1051,11 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; steer it or wait for it to end.");
     const turn = this.newTurn();
     this.localPrompt = (typeof input === "string" ? input : input.text).trimStart().startsWith("/");
+    // A turn stopped while its settings were on their way has ended, but they can still arrive.
+    const earlier = this.prompting;
     this.prompting = (async () => {
+      await earlier;
+      if (turn.done) return;
       const { model, effort, fastMode } = this;
       try {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", "Claude", "use fastMode instead");
@@ -1089,7 +1093,7 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; compact after it ends.");
     const turn = this.newTurn();
     this.localPrompt = true;
-    this.prompting = this.ready().then(() => this.sendPrompt(turn, "/compact")).catch((error: unknown) => this.failTurn(turn, error));
+    this.prompting = Promise.resolve(this.prompting).then(() => this.ready()).then(() => this.sendPrompt(turn, "/compact")).catch((error: unknown) => this.failTurn(turn, error));
     return turn;
   }
 

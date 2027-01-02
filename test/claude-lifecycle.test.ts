@@ -261,6 +261,28 @@ test("with Infinity, an error Claude gives for the Stop is thrown, and the turn 
   await engine.close();
 });
 
+test("a stopped turn's access doesn't reach the turn after it", async () => {
+  const { thread, engine, query } = await open({ onInterrupt: () => undefined }, { access: "ask" });
+  let answer!: () => void;
+  const modes: string[] = [];
+  query().setPermissionMode = (async (mode: string) => {
+    modes.push(mode);
+    if (modes.length === 1) await new Promise<void>((resolve) => (answer = resolve));
+    return { mode };
+  }) as never;
+  const turn = thread.run("One", { access: "accept-edits" });
+  await until(() => answer !== undefined);
+  await turn.interrupt();
+  assert.equal((await turn.result).prompt, "dropped");
+  thread.run("Two", { access: "ask" });
+  await quiet();
+  answer();
+  await until(() => query().inputs.length === 1);
+  assert.deepEqual(modes, ["acceptEdits", "default"]);
+  assert.equal((await thread.planChange({ cwd: CWD, access: "ask" })).how, "none");
+  await engine.close();
+});
+
 test("a turn stopped before its prompt was sent ends at once, and the prompt is never sent", async () => {
   let answer!: (value: Record<string, unknown>) => void;
   const fake = fakeClaudeSdk({ usage: () => new Promise((resolve) => (answer = resolve)), onUser: (message, query) => starts(query, message.uuid) });
