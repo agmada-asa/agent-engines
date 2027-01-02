@@ -8,7 +8,7 @@
  */
 
 import { unifiedDiff } from "../diff.ts";
-import type { AgentEvent, CommandInfo, FileChange, HistoryTurn, NoticeKind, PlanStep, ThreadSetting, ToolCall, TranscriptEntry } from "../types.ts";
+import type { AgentEvent, CommandInfo, FileChange, HistoryTurn, NoticeKind, PlanStep, ThreadSetting, TokenUsage, ToolCall, TranscriptEntry } from "../types.ts";
 
 type Json = Record<string, any>;
 
@@ -112,6 +112,56 @@ export function acpSettings(options: readonly Json[]): ThreadSetting[] {
       })),
     }];
   });
+}
+
+/**
+ * A prompt's token count in the neutral shape. Agents disagree on two points, which
+ * their total settles: whether `inputTokens` includes what was read from and written
+ * to the cache, and whether `outputTokens` includes thinking.
+ */
+export function acpUsage(value: unknown): TokenUsage | undefined {
+  const usage = record(value);
+  if (!usage || typeof usage.inputTokens !== "number" || typeof usage.outputTokens !== "number") return undefined;
+  const count = (key: string) => (typeof usage[key] === "number" ? (usage[key] as number) : 0);
+  const input = count("inputTokens");
+  const output = count("outputTokens");
+  const thought = count("thoughtTokens");
+  const cached = count("cachedReadTokens");
+  const total = count("totalTokens");
+  const cache = cached + count("cachedWriteTokens");
+  // An input smaller than its cache can't include it.
+  const inputs = input >= cache ? [input + cache, input] : [input + cache];
+  const readings = inputs.flatMap((inputTokens) => [output + thought, output].map((outputTokens) => ({ inputTokens, outputTokens })));
+  // Without a total that adds up, the cache counts as beside the input unless that goes over it.
+  const { inputTokens, outputTokens } = readings.find((reading) => reading.inputTokens + reading.outputTokens === total)
+    ?? { inputTokens: total && input + cache + output > total ? inputs.at(-1)! : input + cache, outputTokens: output };
+  return { inputTokens, cachedInputTokens: cached, outputTokens, reasoningOutputTokens: thought, totalTokens: inputTokens + outputTokens };
+}
+
+/** ACP's "quota exceeded" JSON-RPC error. */
+const QUOTA_EXCEEDED = -32003;
+
+/**
+ * Words for an allowance that is used up. Naming a quota isn't enough: "failed to
+ * fetch quota" is another failure, and so is a limit per minute, which passes by itself.
+ */
+const QUOTA_TEXT = new RegExp(
+  [
+    String.raw`\b(?:quota|usage limit|credits?|balance) (?:(?:is|are|was|were|has been|have been) )?(?:exceeded|exhausted|reached|depleted|used up)\b`,
+    String.raw`\b(?:exceeded|exhausted|reached|hit|used up|out of|over) (?:(?:all|of|your|the|this|its|current|available|remaining|free|plan|tier|account|model|daily|weekly|monthly|\d+-hour)(?:'s)? )*(?:quota|usage limit|credits)\b`,
+    String.raw`\binsufficient[ _](?:quota|credits?|balance|funds)\b`,
+  ].join("|"),
+  "iu",
+);
+const SHORT_LIMIT_TEXT = /\bper[ -]?(?:second|minute)\b|\/ ?(?:s|secs?|seconds?|m|mins?|minutes?)\b|\b[rt]p[ms]\b|\brate[ _-]?limit/iu;
+
+/** Whether an agent's error says the account's allowance is used up. The reason can be in the message or in `data`. */
+export function isQuotaError(error: { code: number; message: string; data?: unknown }): boolean {
+  if (error.code === QUOTA_EXCEEDED) return true;
+  const data = typeof error.data === "string" ? { message: error.data } : record(error.data) ?? {};
+  // A link to a page about rate limits says nothing about which limit this was.
+  const text = [error.message, data.message, data.details].filter((part) => typeof part === "string").join("\n").replace(/https?:\/\/\S+/giu, "");
+  return QUOTA_TEXT.test(text) && !SHORT_LIMIT_TEXT.test(text);
 }
 
 /** One session's updates as events, and the turns seen so far. */

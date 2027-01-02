@@ -25,6 +25,7 @@ export class FakeRpcError extends Error {
   constructor(
     readonly code: number,
     message: string,
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -233,7 +234,8 @@ export class FakeAcpAgent extends EventEmitter implements AcpChildProcess {
       this.write({ jsonrpc: "2.0", id, result: result ?? null });
     } catch (error) {
       const code = error instanceof FakeRpcError ? error.code : -32603;
-      this.write({ jsonrpc: "2.0", id, error: { code, message: error instanceof Error ? error.message : String(error) } });
+      const data = error instanceof FakeRpcError && error.data !== undefined ? { data: error.data } : {};
+      this.write({ jsonrpc: "2.0", id, error: { code, message: error instanceof Error ? error.message : String(error), ...data } });
     }
   }
 }

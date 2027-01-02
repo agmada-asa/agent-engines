@@ -56,6 +56,8 @@ if (result.status === "failed") handle(result.error?.kind);
 - **Requests block the turn.** With `access: "ask"`, every `request` event (approval, question or MCP elicitation) waits until its `respond()` is called. Unanswered ones are cancelled when the turn ends.
 - **Keep one engine per runtime** for the app's lifetime and call `engine.close()` on shutdown. `createEngine` starts nothing until first use.
 - **Each Claude thread is its own process.** Close threads you're done with (`thread.close()`).
+- **`usage` is per turn** on every runtime. Add turns up for a thread's total; don't subtract one from the next.
+- **Changing `access` or `outputSchema` can need a restart on Claude.** While background work is running, such a turn fails instead of stopping it. Wait for the work, or call `thread.stopTask(id)`, then send the turn again.
 - **Resume with the same `cwd`:** `engine.resumeThread(id, { cwd })`. Store `thread.id`.
 - **Check `await engine.capabilities()`** before optional features (goals, compaction, rewind, structured output, steering). Unsupported methods throw `UnsupportedFeatureError`; ACP's `steer` throws `SteerRejectedError`.
 - **Some options are runtime-specific.** A "Not supported" option in `docs/reference/thread-options.md` throws rather than being ignored. Runtime-only settings go in `codex: {…}` or `claude: {…}`.

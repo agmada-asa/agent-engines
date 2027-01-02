@@ -59,6 +59,7 @@ export class FakeQuery {
 
   async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(options: unknown) {
     this.calls.push({ method: "usage", args: [options] });
+    if (typeof this.script.usage === "function") return this.script.usage(this);
     return this.script.usage ?? { subscription_type: "max", rate_limits_available: false, rate_limits: null };
   }
 
@@ -82,6 +83,10 @@ export class FakeQuery {
 
   async setPermissionMode(mode: string) {
     this.calls.push({ method: "setPermissionMode", args: [mode] });
+    if (this.script.onPermissionMode) return this.script.onPermissionMode(mode, this);
+    // As Claude Code does: skipping permissions has to be allowed at launch.
+    if (mode === "bypassPermissions" && !this.options.allowDangerouslySkipPermissions) throw new Error("Cannot set permission mode to bypassPermissions");
+    return { mode };
   }
 
   async getContextUsage() {
@@ -178,7 +183,12 @@ export interface FakeClaudeScript {
   version?: string;
   initError?: Error;
   commands?: Message[];
-  usage?: Message;
+  /** What the usage call returns. A resumed process's `session.model_usage` is what the session had used before it. */
+  usage?: Message | ((query: FakeQuery) => Message | Promise<Message>);
+  /** Answers `setPermissionMode`; the default is the mode asked for. */
+  onPermissionMode?: (mode: string, query: FakeQuery) => { mode: string } | Promise<{ mode: string }>;
+  /** Saved sessions, newest first, for `listSessions`, which pages through them as the SDK does. */
+  sessions?: Message[];
   /** Runs for each user message the engine sends. */
   onUser?: (message: Message, query: FakeQuery) => void | Promise<void>;
   /** Runs on `interrupt`; what it returns is the interrupt receipt. */
@@ -216,15 +226,22 @@ export function fakeClaudeSdk(script: FakeClaudeScript = {}): {
       calls.push({ method: "forkSession", args: [id, options] });
       return { sessionId: `fork-of-${id}` };
     },
-    listSessions: async (options: unknown) => {
+    listSessions: async (options: { limit?: number; offset?: number }) => {
       calls.push({ method: "listSessions", args: [options] });
-      return [
+      const { limit, offset = 0 } = options;
+      return script.sessions?.slice(offset, limit ? offset + limit : undefined) ?? [
         { sessionId: "s-old", summary: "Old work", lastModified: 1_790_000_000_000, firstPrompt: "Fix the build", cwd: "/tmp" },
         { sessionId: "s-new", summary: "Auto summary", customTitle: "Tests", lastModified: 1_790_000_900_000, firstPrompt: "Add tests", gitBranch: "main", cwd: "/tmp", createdAt: 1_789_000_000_000 },
       ];
     },
     renameSession: async (id: string, title: string, options: unknown) => {
       calls.push({ method: "renameSession", args: [id, title, options] });
+    },
+    archiveSession: async (id: string, options: unknown) => {
+      calls.push({ method: "archiveSession", args: [id, options] });
+    },
+    unarchiveSession: async (id: string, options: unknown) => {
+      calls.push({ method: "unarchiveSession", args: [id, options] });
     },
     resolveSettings: async (options: unknown) => {
       calls.push({ method: "resolveSettings", args: [options] });

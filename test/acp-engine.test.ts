@@ -717,6 +717,25 @@ for (const [name, given, words] of [
   });
 }
 
+test("a turn that took two prompts has both prompts' usage", async () => {
+  let prompts = 0;
+  const { engine } = engineWith({
+    "session/prompt": async (params, server) => {
+      prompts += 1;
+      if (prompts === 1) await server.ask("session/request_permission", { sessionId: params.sessionId, toolCall: QUESTION_CALL, options: QUESTION_OPTIONS });
+      return { stopReason: "end_turn", usage: { inputTokens: 100 * prompts, outputTokens: prompts, totalTokens: 101 * prompts } };
+    },
+  });
+  const thread = await engine.startThread({ cwd: CWD, access: "ask" });
+  const turn = thread.run("Ask me");
+  for await (const event of turn) {
+    if (event.type === "request") await (event.request as QuestionRequest).respond({ interaction_1: ["Purple"] });
+  }
+  assert.equal(prompts, 2);
+  assert.deepEqual((await turn.result).usage, { inputTokens: 300, cachedInputTokens: 0, outputTokens: 3, reasoningOutputTokens: 0, totalTokens: 303 });
+  await engine.close();
+});
+
 test("an error after a free-text answer fails the turn without retrying", async () => {
   const order: string[] = [];
   const { engine } = engineWith({

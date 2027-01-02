@@ -45,6 +45,16 @@ Codex approvals can carry more:
 
 Each `diff` is unified hunks with no `---`/`+++` header, the same from both runtimes. A new file is all `+` lines, a deleted one all `-`, and a Codex move names the new path in `movedTo`. Neither runtime reports files a shell command writes.
 
+## Token usage
+
+`usage` on a turn's result, and on its `turn.completed` or `turn.failed` event, is what that turn used on every runtime, not the thread's running total. Add turns up for a thread's total. `inputTokens` includes cached input, and `outputTokens` includes reasoning.
+
+- It counts the turn's subagents. Tokens a subagent uses after its turn ended count towards the next one. On Claude it also counts small calls Claude Code makes for itself, such as naming the session.
+- It's missing, rather than zero, when the runtime didn't say. That's so for a Claude turn cut short because its process died, its thread was closed or Claude answered with another model, a Codex turn stopped before its first model call finished, and an ACP agent that doesn't report usage. It's also so, rarely, for the first turn of a Claude process that carries on a session, if Claude Code doesn't say within three seconds what the session had used before.
+- Codex also sends `usage` events while a turn runs. Each has the turn's tokens so far and replaces the last. The first turn after a fork or a rewind sends none for its first model call, because Codex could be repeating an old count there; the turn's own `usage` is complete. Claude and ACP agents send none.
+
+For how full the context window is, use `thread.contextUsage()`.
+
 ## Text phases
 
 Codex marks each agent message's `phase` on `text.delta` and `text.done`: `commentary` for a progress note between tool calls, `answer` for the reply. Claude's text events have no phase. A turn's result text is never a progress note.
@@ -85,3 +95,4 @@ thread.subscribe((event) => {
 - `retrying` means the runtime will try the model request again. The turn has not failed.
 - When a finished subagent begins another turn, it reports `subagent.started` again with the same `subagentId`, then its own `subagent.ended`. Queuing a Codex message without waking the subagent doesn't start it. From Claude, `prompt` on that second start is the new message, and older run IDs can't change the current run.
 - A task a subagent launched carries that subagent's `agentId`. `task.ended` needs the `task.started` from the same thread handle, so a task begun before a resume doesn't end on the new handle.
+- When the runtime's process ends, every task and subagent it was running gets its `task.ended` or `subagent.ended` with `status: "stopped"`, since nothing will report on it again. Closing a Claude thread ends its process, and its background commands with it. Codex threads share one process, which ends when you close the engine. A Claude Code process that was killed, or crashed, can leave a shell command running on its own, which the thread no longer tracks.

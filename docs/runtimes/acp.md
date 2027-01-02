@@ -23,6 +23,7 @@ What it can do comes from the agent's `initialize` answer, so `capabilities()` d
 - **Model and effort.** `model` and `effort` set the session's `model` and `thought_level` options. `fastMode` is ignored.
 - **Session settings.** `thread.settings()` lists every option the agent offers, choices and on/off toggles, and `setSetting(id, value)` changes one. A change the agent makes itself arrives as `settings.updated`.
 - **Resuming** loads the session, which replays its history into `history()`.
+- **Usage.** A turn's `usage` comes from the agent's answer to the prompt, when it gives one. Agents differ in whether cached input and thinking are part of their input and output counts; the engine includes both, as on the other runtimes.
 - **Probing.** `models()` and `commands()` open a session in a temporary folder when no thread is open, and the agent may keep it in its own list.
 - **Files and terminals** stay with the agent. The engine doesn't offer the client file system or terminal.
 - **Updates.** An engine with an `updater` checks and moves the agent with the agent's own updater; see [Updating OpenCode and Antigravity](updates.md#acp-agents). Without one, `runtimeVersion()` only says whether the command is there, and `updateRuntime()` throws `UnsupportedFeatureError`.

@@ -156,11 +156,10 @@ test("subAgentActivity starts and ends a subagent", () => {
 });
 
 test("usage, rate limits and a usage-limit failure with its reset time", () => {
-  const n = normalizer();
-  const usage = n.normalize("thread/tokenUsage/updated", {
-    threadId: T, turnId: "turn-1",
-    tokenUsage: { total: { totalTokens: 120, inputTokens: 100, cachedInputTokens: 40, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 5 }, last: {}, modelContextWindow: 400000 },
-  });
+  const n = new CodexNormalizer(T, { fresh: true });
+  n.normalize("turn/started", { threadId: T, turn: { id: "turn-1", items: [], status: "inProgress" } });
+  const counted = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 40, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 5 };
+  const usage = n.normalize("thread/tokenUsage/updated", { threadId: T, turnId: "turn-1", tokenUsage: { total: counted, last: counted, modelContextWindow: 400000 } });
   assert.deepEqual((usage[0] as any).usage, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120, contextWindow: 400000 });
   const limits = n.normalize("account/rateLimits/updated", {
     rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1792673294 }, secondary: { usedPercent: 13, windowDurationMins: 10080, resetsAt: 1793089658 }, rateLimitReachedType: "primary" },

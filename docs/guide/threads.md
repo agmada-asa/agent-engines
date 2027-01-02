@@ -17,7 +17,7 @@ await thread.rewind(turns[1].id, { files: true });
 await thread.run("The edited prompt");
 ```
 
-`listThreads({ cwd, search, limit, archived })` lists threads newest first, including ones started outside this library. `limit` defaults to 50, and `archived` (Codex) lists archived threads instead of active ones. Codex leaves subagents out, and answers from its thread database, as its own client does, so a list or a search is quick however many threads are stored. It reads the session files themselves, which can take seconds, for archived threads, and when the database can't be read or has no thread to list. So a session file copied in by hand, while Codex has other threads for that folder, is not listed until Codex next reads the files; `resumeThread` opens it either way. A search can also miss a title that only an old Codex's session files hold. A thread's `cwd` is the one you listed by. In a list of every folder it can be the resolved path (on macOS, `/private/tmp` for `/tmp`), so resolve both before comparing it with a folder.
+`listThreads({ cwd, search, limit, archived })` lists threads newest first, including ones started outside this library. `limit` defaults to 50, and `archived: true` lists archived threads instead of active ones. `archiveThread` and `unarchiveThread` move a thread between the two, on Codex and Claude. Codex leaves subagents out, and answers from its thread database, as its own client does, so a list or a search is quick however many threads are stored. It reads the session files themselves, which can take seconds, for archived threads, and when the database can't be read or has no thread to list. So a session file copied in by hand, while Codex has other threads for that folder, is not listed until Codex next reads the files; `resumeThread` opens it either way. A search can also miss a title that only an old Codex's session files hold. A thread's `cwd` is the one you listed by. In a list of every folder it can be the resolved path (on macOS, `/private/tmp` for `/tmp`), so resolve both before comparing it with a folder.
 
 A long Codex history is read in pages, with fewer turns in each when they're large. Codex sends a page as one message, and the engine reads messages up to 32 MB. If a single turn is larger than that, `history()` and `readThread()` reject for that thread, and turns running on other threads carry on. `rewind()` doesn't read the turns it keeps, and reads the ones it drops only to undo their edits (`files: true` with no snapshot), so it rejects only when one of those is over the limit. `lastTurn()` rejects when the newest turn's reply is over it, or when the turn has no final reply yet (it stopped early, say) and is over it as a whole. The error is a `CodexResponseTooLargeError`.
 
@@ -45,7 +45,9 @@ await thread.run("Plan the migration", { mode: "plan" }).result;
 await thread.run("Go ahead", { mode: "default", access: "accept-edits" }).result;
 ```
 
-On Claude, a new access level restarts the thread's process (the session is kept), because Claude Code only takes some of it at launch. A mode change does not.
+Claude Code switches mode, and most access levels, while it runs. It takes two things only at launch: permission to skip approvals, and which tools are off. So going to `full` on a thread that didn't start with it, or going to or from `read-only`, restarts the thread's process. The session is kept.
+
+A restart would stop the thread's background work, such as a dev server or a subagent still running. While there is any, a turn that needs a restart fails, its message names the work, and nothing changes. Wait for the work to end, or stop it with `stopTask()`, then send the turn again. A rewind restarts the process too, and does stop that work.
 
 The two runtimes end plan mode differently:
 
@@ -66,7 +68,7 @@ const result = await thread.run("Classify this message", {
 result.output; // { kind: "answer" }, or undefined if the reply was not valid JSON
 ```
 
-A schema on the thread applies to every turn. A turn's own schema wins, and `outputSchema: null` turns it off for one turn. Claude takes a schema per process, so changing it restarts the process before the turn.
+A schema on the thread applies to every turn. A turn's own schema wins, and `outputSchema: null` turns it off for one turn. Claude takes a schema per process, so changing it restarts the process before the turn. Like [a change of access](#plan-mode-and-access-per-turn) that needs a restart, the turn fails while background work is running.
 
 ## Files
 

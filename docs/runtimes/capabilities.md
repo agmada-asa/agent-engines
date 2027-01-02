@@ -14,7 +14,7 @@ ACP's answers depend on the agent, because they come from its `initialize` reply
 | Fork | Yes, through any turn | Yes, through any turn | Whole session, if the agent offers it |
 | Rewind | Conversation and files | Conversation, and files with `fileCheckpoints` | No |
 | List and read threads | Yes | Yes | If the agent can list and load sessions |
-| Rename, archive | Both | Rename only | No |
+| Rename, archive | Yes | Yes | No |
 | Plan mode | Yes | Yes | If the agent has a plan mode |
 | Structured output | Yes | Yes | No |
 | Files | Named by path | PDFs and text as documents | Embedded, or linked |

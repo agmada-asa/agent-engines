@@ -157,7 +157,7 @@ test("an output schema starts the process with it and the result carries the par
   await engine.close();
 });
 
-test("switching mode sets the permission mode; switching access restarts with the new one", async () => {
+test("switching mode sets the permission mode; switching to read-only restarts with its tools off", async () => {
   const { sdk, queries } = fakeClaudeSdk({ onUser: replying("ok") });
   const engine = new ClaudeEngine({ sdk });
   const thread = await engine.startThread({ cwd: "/tmp", access: "accept-edits" });
@@ -386,7 +386,7 @@ test("MCP controls, context usage, skills and plugins go to the running process"
   await engine.close();
 });
 
-test("rename, config and plugins use the SDK; archive and sign-in are refused", async () => {
+test("rename, config and plugins use the SDK; sign-in is refused", async () => {
   const { sdk, calls } = fakeClaudeSdk();
   const engine = new ClaudeEngine({ sdk });
   await engine.renameThread("s1", "New title", { cwd: "/tmp" });
@@ -394,7 +394,6 @@ test("rename, config and plugins use the SDK; archive and sign-in are refused", 
   const config = await engine.config({ cwd: "/tmp" });
   assert.deepEqual(config, { provider: "claude", values: { model: "opus" }, sources: [{ name: "userSettings", path: "/home/.claude/settings.json", values: { model: "opus" } }] });
   assert.deepEqual(await engine.plugins({ cwd: "/tmp" }), [{ id: "linear", name: "linear", installed: true, enabled: true, marketplace: "official", version: "1.0" }]);
-  await assert.rejects(engine.archiveThread("s1", { cwd: "/tmp" }), UnsupportedFeatureError);
   await assert.rejects(engine.login(), UnsupportedFeatureError);
   await engine.close();
 });
