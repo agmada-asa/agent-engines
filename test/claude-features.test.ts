@@ -232,7 +232,10 @@ test("thread options: limits, agents, folders, fallbacks, suggestions, title and
   assert.equal(options.agentProgressSummaries, true);
   assert.equal(options.includeHookEvents, true);
   assert.deepEqual(options.plugins, [{ type: "local", path: "/plugins/x" }]);
-  assert.deepEqual(options.hooks, { PreToolUse: [] });
+  assert.deepEqual(options.hooks.PreToolUse, []);
+  // The engine's own, which is how it learns what Claude has scheduled.
+  assert.deepEqual(Object.keys(options.hooks), ["PreToolUse", "Stop"]);
+  assert.equal(options.perTaskStopAffordance, true);
   assert.equal(options.env.CLAUDE_CONFIG_DIR, "/alt/claude");
   await engine.close();
 });

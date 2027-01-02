@@ -80,6 +80,7 @@ export default defineConfig({
           { text: "Sign-in and billing", link: "/guide/sign-in" },
           { text: "Models, effort and speed", link: "/guide/models" },
           { text: "Threads and history", link: "/guide/threads" },
+          { text: "Steer, stop and carry on", link: "/guide/steer-and-stop" },
           { text: "Events", link: "/guide/events" },
           { text: "Agent features", link: "/guide/agent-features" },
           { text: "Processes and failures", link: "/guide/processes" },

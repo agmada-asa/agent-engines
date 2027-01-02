@@ -78,6 +78,11 @@ export class AcpClient {
   private lineLength = 0;
   private stderrTail = "";
   private closed = false;
+  private hasExited!: () => void;
+  /** Settles when the child is gone, which a stuck one is only once it's killed, seconds after `close`. */
+  readonly exited = new Promise<void>((resolve) => (this.hasExited = resolve));
+  /** How many messages the agent has sent: whether that grows says whether it's responding. */
+  messages = 0;
 
   private constructor(
     private readonly child: AcpChildProcess,
@@ -95,8 +100,13 @@ export class AcpClient {
       client.stderrTail = (client.stderrTail + String(chunk)).slice(-STDERR_TAIL_BYTES);
     });
     child.stdin.on("error", (error) => client.shutdown(new RuntimeConnectionError(`Could not write to the ACP agent: ${error.message}`, { cause: error })));
-    child.on("error", (error) => client.shutdown(new RuntimeConnectionError(`The ACP agent did not start: ${error.message}`, { cause: error })));
+    child.on("error", (error) => {
+      // One that never started has no exit to report.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") client.hasExited();
+      client.shutdown(new RuntimeConnectionError(`The ACP agent did not start: ${error.message}`, { cause: error }));
+    });
     child.on("close", (code, signal) => {
+      client.hasExited();
       const detail = client.stderrTail.trim() ? `: ${client.stderrTail.trim().split("\n").slice(-3).join(" ")}` : "";
       client.shutdown(new RuntimeConnectionError(`The ACP agent exited (${signal ?? code ?? "unknown"})${detail}`));
     });
@@ -152,9 +162,9 @@ export class AcpClient {
     return () => this.closeListeners.delete(listener);
   }
 
-  /** Ends the connection and stops the agent. */
-  async close(): Promise<void> {
-    this.shutdown(new RuntimeConnectionError("The ACP agent connection closed."));
+  /** Ends the connection and stops the agent. `reason` is the error every waiting request gets. */
+  async close(reason: Error = new RuntimeConnectionError("The ACP agent connection closed.")): Promise<void> {
+    this.shutdown(reason);
   }
 
   private write(message: unknown): void {
@@ -196,6 +206,7 @@ export class AcpClient {
       return;
     }
     if (typeof message !== "object" || message === null) return;
+    this.messages++;
     const hasId = message.id !== undefined && message.id !== null;
     if (typeof message.method === "string") {
       if (hasId) void this.answer(message.id, message.method, message.params);

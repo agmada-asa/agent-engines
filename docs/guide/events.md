@@ -10,7 +10,7 @@ A turn is an async iterable of `AgentEvent`s. `thread.subscribe()` sees every ev
 
 | Area | Events |
 | --- | --- |
-| Turn | `turn.started`, `turn.completed`, `turn.failed` |
+| Turn | `turn.started`, `turn.completed`, `turn.failed`, `steer.updated` |
 | Text | `text.delta`, `text.done`, `reasoning.delta`, `reasoning.done` |
 | Tools | `tool.input.progress`, `tool.started`, `tool.output.delta`, `tool.progress`, `tool.completed` |
 | Files | `file.changed`, `diff.updated` |
@@ -25,6 +25,8 @@ A turn is an async iterable of `AgentEvent`s. `thread.subscribe()` sees every ev
 The union grows in minor releases. A `switch` on `event.type` should have a default branch rather than an exhaustive check that fails to compile when a new member arrives.
 
 Events from a subagent carry its `agentId`.
+
+`steer.updated` follows one [steer](/guide/steer-and-stop#steering) by its `steerId`: `accepted`, then what became of it. `turn.completed` and `turn.failed` carry the same `threadState` and `prompt` as the turn's result. See [After a turn ends](/guide/steer-and-stop#after-a-turn-ends).
 
 ## Requests
 
@@ -93,6 +95,7 @@ thread.subscribe((event) => {
 - `status` is a hint for a status line, not a turn lifecycle. Use `turn.completed` and `turn.failed` for that. A Codex `idle` usually arrives after `turn.completed`, so it reaches `thread.subscribe` but not the turn's iterator.
 - Claude reports `idle` and `waiting` only through session-state events, which the SDK sends when a session opts in. The engine doesn't opt in, so from Claude expect `working`, `compacting` and `retrying`. A pending `request` is the sign it's waiting.
 - `retrying` means the runtime will try the model request again. The turn has not failed.
+- When Stop ends Claude's background work, Claude would wake to say so. The engine stops that turn as it starts and sends no events for it. Claude's own transcript has a short interrupted turn there.
 - When a finished subagent begins another turn, it reports `subagent.started` again with the same `subagentId`, then its own `subagent.ended`. Queuing a Codex message without waking the subagent doesn't start it. From Claude, `prompt` on that second start is the new message, and older run IDs can't change the current run.
 - A task a subagent launched carries that subagent's `agentId`. `task.ended` needs the `task.started` from the same thread handle, so a task begun before a resume doesn't end on the new handle.
 - When the runtime's process ends, every task and subagent it was running gets its `task.ended` or `subagent.ended` with `status: "stopped"`, since nothing will report on it again. Closing a Claude thread ends its process, and its background commands with it. Codex threads share one process, which ends when you close the engine. A Claude Code process that was killed, or crashed, can leave a shell command running on its own, which the thread no longer tracks.

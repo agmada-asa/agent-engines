@@ -15,14 +15,14 @@ import { checkMinimumVersion } from "../src/versions.ts";
 const source = (path: string) => readFile(new URL(`../src/codex/${path}`, import.meta.url), "utf8");
 
 test("every Codex method the engine calls is in the contract", async () => {
-  const code = (await source("engine.ts")) + (await source("client.ts"));
+  const code = (await source("engine.ts")) + (await source("client.ts")) + (await source("running.ts"));
   const called = new Set([...code.matchAll(/request(?:<[^>]*>)?\(\s*"([^"]+)"/gu)].map((match) => match[1]));
   assert.ok(called.size >= 8, "the scan should find the engine's requests");
   for (const method of called) assert.ok((CODEX_PROTOCOL_CONTRACT.clientRequests as readonly string[]).includes(method), `${method} is missing from the contract`);
 });
 
 test("every notification and server request the normaliser handles is in the contract", async () => {
-  const code = await source("normalize.ts");
+  const code = (await source("normalize.ts")) + (await source("engine.ts"));
   const handled = [...code.matchAll(/(?:case|method ===) "([a-z][A-Za-z]*(?:\/[A-Za-z]+)+|error)"/gu)].map((match) => match[1]);
   const known = new Set<string>([...CODEX_PROTOCOL_CONTRACT.serverNotifications, ...CODEX_PROTOCOL_CONTRACT.serverRequests]);
   assert.ok(handled.length >= 10);

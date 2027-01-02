@@ -25,7 +25,7 @@ import type {
   TurnError,
 } from "../types.ts";
 import { wholeFileDiff } from "../diff.ts";
-import { AgentEngineError } from "../errors.ts";
+import { AgentEngineError, turnFailure } from "../errors.ts";
 import { addUsage, subtractUsage } from "../usage.ts";
 
 type Json = Record<string, any>;
@@ -180,40 +180,43 @@ export function classifyCodexError(error: Json | undefined | null, limits: reado
   const kind = errorKind(error?.codexErrorInfo);
   const resetsAt = limits.filter((limit) => limit.status === "rejected" && limit.resetsAt).map((limit) => limit.resetsAt!)
     .sort((a, b) => b.getTime() - a.getTime())[0];
-  if ((kind && /deadline/iu.test(kind)) || DEADLINE_EXCEEDED.test(message)) return { kind: "deadline", message };
+  if ((kind && /deadline/iu.test(kind)) || DEADLINE_EXCEEDED.test(message)) return turnFailure("deadline", message);
   switch (kind) {
     case "usageLimitExceeded":
     case "sessionBudgetExceeded":
-      return { kind: "usage-limit", message, ...(resetsAt ? { resetsAt } : {}) };
+      return turnFailure("usage-limit", message, resetsAt);
     case "apiKeySpendLimitExceeded": // Codex 0.177+: a spend cap on the key, project or organisation
     case "projectSpendLimitExceeded":
     case "organizationSpendLimitExceeded":
       // A spend cap isn't a subscription window, so a window's reset time would be wrong here.
-      return { kind: "usage-limit", message };
+      return turnFailure("usage-limit", message);
     case "cyberPolicy":
     case "bioPolicy": // Codex 0.177+
     case "misalignmentPolicyViolation":
     case "inferenceHookDenied": // Codex 0.177+: an administrator's inference hook refused the request
-      return { kind: "policy", message };
+      return turnFailure("policy", message);
     case "rateLimitExceeded":
-      return { kind: "rate-limit", message, ...(resetsAt ? { resetsAt } : {}) };
+      return turnFailure("rate-limit", message, resetsAt);
     case "serverOverloaded":
     case "policyCapacityUnavailable": // Codex 0.167+
     case "flexUnavailable": // the flex service tier has no capacity just now
-      return { kind: "rate-limit", message };
+      return turnFailure("rate-limit", message);
     case "modelNotFound": // Codex 0.167+
-      return { kind: "model", message };
+      return turnFailure("model", message);
     case "contextWindowExceeded":
-      return { kind: "context-window", message };
+      return turnFailure("context-window", message);
     case "unauthorized":
-      return { kind: "auth", message };
+      return turnFailure("auth", message);
     case "httpConnectionFailed":
     case "responseStreamConnectionFailed":
     case "responseStreamDisconnected":
     case "responseTooManyFailedAttempts":
-      return { kind: "connection", message };
+      return turnFailure("connection", message);
+    case "internalServerError":
+      // The model's servers failed, not the request.
+      return { ...turnFailure("other", message), retryable: true };
     default:
-      return { kind: "other", message };
+      return turnFailure("other", message);
   }
 }
 
@@ -395,6 +398,12 @@ export class CodexNormalizer {
   currentTurnId = "";
   private readonly subagents = new Set<string>();
   private readonly endedSubagents = new Set<string>();
+  /** What each subagent was started for, when Codex said. */
+  private readonly subagentNames = new Map<string, string>();
+  /** Subagent → the turn it's running. */
+  private readonly subagentTurns = new Map<string, string>();
+  /** The main thread's shell commands → the turn that started each. */
+  private readonly commandTurns = new Map<string, string>();
   private readonly turnText = new Map<string, string>();
   private readonly turnErrors = new Map<string, Json>();
   private readonly phases = new Map<string, MessagePhase>();
@@ -413,6 +422,27 @@ export class CodexNormalizer {
   /** Subagent thread IDs seen so far, so the engine can route and delete them. */
   get subagentIds(): string[] {
     return [...this.subagents];
+  }
+
+  /** Subagents with a turn running, as far as this thread saw, and the turn. */
+  get runningSubagents(): ReadonlyMap<string, string> {
+    return this.subagentTurns;
+  }
+
+  /** What a subagent was started for. */
+  subagentName(id: string): string | undefined {
+    return this.subagentNames.get(id);
+  }
+
+  /** The main thread's turn that started a shell command, by its item ID. */
+  commandTurn(itemId: string): string | undefined {
+    return this.commandTurns.get(itemId);
+  }
+
+  /** Ends a turn Codex is still holding, here only: returns what it had used. */
+  abandonTurn(): TokenUsage | undefined {
+    this.currentTurnId = "";
+    return this.tokens.take();
   }
 
   /** The changes a `fileChange` item announced when it started, for the approval that follows. */
@@ -438,6 +468,8 @@ export class CodexNormalizer {
     const base = { threadId: this.threadId, turnId: this.currentTurnId };
     const events = [...this.subagents].flatMap((id) => this.subagentEnded(base, id, "stopped", "The Codex app-server ended."));
     this.currentTurnId = "";
+    this.subagentTurns.clear();
+    this.commandTurns.clear();
     this.tokens.reset();
     const usage = this.tokens.take();
     return { events, ...(usage ? { usage } : {}) };
@@ -473,7 +505,10 @@ export class CodexNormalizer {
       case "turn/started": {
         this.tokens.turnStarted(String(p.threadId));
         // A message can be queued without waking an idle child. Its own turn is the start signal.
-        if (agentId) return this.subagentStarted(base(), agentId, {});
+        if (agentId) {
+          this.subagentTurns.set(agentId, String(record(p.turn)?.id ?? ""));
+          return this.subagentStarted(base(), agentId, {});
+        }
         const turnId = String(record(p.turn)?.id ?? "");
         this.currentTurnId = turnId;
         return [{ ...base(turnId), type: "turn.started" }];
@@ -541,7 +576,10 @@ export class CodexNormalizer {
         const turn = record(p.turn) ?? {};
         const error = record(turn.error) ?? this.turnErrors.get(String(turn.id));
         this.tokens.turnEnded(String(p.threadId), turn.status === "interrupted" || (turn.status === "failed" && classifyCodexError(error).kind === "usage-limit"));
-        return agentId ? [] : this.turnCompleted(turn);
+        if (!agentId) return this.turnCompleted(turn);
+        this.subagentTurns.delete(agentId);
+        // Its parent reports how a subagent ended, unless they were stopped together.
+        return turn.status === "interrupted" ? this.subagentEnded(base(), agentId, "stopped") : [];
       }
       case "hook/started": {
         const run = record(p.run) ?? {};
@@ -621,6 +659,7 @@ export class CodexNormalizer {
       return [];
     }
     if (item.type === "contextCompaction") return [{ ...base, type: "status", status: { state: "compacting" } }];
+    if (item.type === "commandExecution" && !base.agentId) remember(this.commandTurns, String(item.id), base.turnId);
     const tool = codexTool(item);
     if (!tool) return [];
     if (startedAtMs !== undefined) remember(this.toolStarts, String(item.id), startedAtMs);
@@ -683,6 +722,8 @@ export class CodexNormalizer {
 
   private subagentStarted(base: { threadId: string; turnId: string }, id: string, details: { description?: string; prompt?: unknown; model?: unknown }): AgentEvent[] {
     // The same start twice is dropped. A subagent that has ended and starts again was given more work.
+    const name = details.description || (typeof details.prompt === "string" ? details.prompt : "");
+    if (name && !this.subagentNames.has(id)) this.subagentNames.set(id, name);
     if (!id || (this.subagents.has(id) && !this.endedSubagents.delete(id))) return [];
     this.subagents.add(id);
     return [{
@@ -719,10 +760,12 @@ export class CodexNormalizer {
     const error = record(turn.error) ?? this.turnErrors.get(turnId);
     this.turnErrors.delete(turnId);
     if (this.currentTurnId === turnId) this.currentTurnId = "";
+    // Codex ended it itself, so its message is saved; the thread corrects this when it knows better.
+    const ending = { ...(usage ? { usage } : {}), threadState: "reusable" as const, prompt: "kept" as const };
     if (turn.status === "failed") {
-      return [{ ...base, type: "turn.failed", error: classifyCodexError(error, this.limits), ...(usage ? { usage } : {}) }];
+      return [{ ...base, type: "turn.failed", error: classifyCodexError(error, this.limits), ...ending }];
     }
-    return [{ ...base, type: "turn.completed", status: turn.status === "interrupted" ? "interrupted" : "completed", text, ...(usage ? { usage } : {}) }];
+    return [{ ...base, type: "turn.completed", status: turn.status === "interrupted" ? "interrupted" : "completed", text, ...ending }];
   }
 
   private event<T extends Omit<AgentEvent, "threadId" | "turnId">>(body: T): AgentEvent {

@@ -142,9 +142,14 @@ test("Claude: a steer sent while the starting total is read follows its prompt",
 });
 
 test("Claude: an interrupted turn has its own usage, and the turn after doesn't count it again", async () => {
+  let running = false;
   const { sdk, queries, reply } = countingClaude({
-    onUser: (message, query) => (JSON.stringify(message).includes("long") ? undefined : reply(query)),
-    onInterrupt: (query) => reply(query, { subtype: "error_during_execution", is_error: true }),
+    onUser: (message, query) => ((running = JSON.stringify(message).includes("long")) ? undefined : reply(query)),
+    // Claude answers an interrupt with a result only while a turn runs.
+    onInterrupt: (query) => {
+      if (running) reply(query, { subtype: "error_during_execution", is_error: true });
+      running = false;
+    },
   });
   const engine = new ClaudeEngine({ sdk });
   const thread = await engine.startThread({ cwd: "/tmp" });

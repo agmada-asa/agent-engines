@@ -47,15 +47,19 @@ export async function smokeScenario(engine: Engine, thread: Omit<ThreadOptions, 
 
     // Steer: change the answer while the command runs.
     let steered = false;
+    let read: string | undefined;
     const steerTurn = first.run("Run the shell command `sleep 8; echo tick`, then reply with its output and nothing else.");
     const a = await drive(steerTurn, (event) => {
       if (!steered && !event.agentId && event.type === "tool.started") {
         steered = true;
         void steerTurn.steer("Change of plan: once the command has finished, reply with exactly the word BANANA and nothing else.")
-          .then(() => log("steer: accepted"), (error: unknown) => log(`steer: rejected (${String(error)})`));
+          .then((steer) => steer.outcome)
+          .then((outcome) => log(`steer: ${(read = outcome)}`), (error: unknown) => log(`steer: rejected (${String(error)})`));
       }
     });
     log(summary("steered turn", a.events, a.result));
+    assert.equal(read, "read", "the steer wasn't reported as read by the end of its turn");
+    assert.deepEqual([a.result.threadState, a.result.prompt], ["reusable", "kept"]);
     assert.equal(steered, true, "the turn ran no tool, so there was nothing to steer during");
     assert.equal(a.result.status, "completed");
     assert.match(a.result.text, /banana/iu);
@@ -69,6 +73,7 @@ export async function smokeScenario(engine: Engine, thread: Omit<ThreadOptions, 
     log(`${summary("interrupted turn", b.events, b.result)} in ${Math.round((Date.now() - started) / 1000)}s`);
     assert.equal(b.result.status, "interrupted");
     assert.ok(Date.now() - started < 90_000, "the interrupt did not stop the command");
+    assert.deepEqual(await first.pendingWork(), [], "the stopped command is still listed as running");
 
     // Resume in a fresh thread object; history stays with the runtime.
     await first.close();

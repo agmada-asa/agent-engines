@@ -45,6 +45,7 @@ export {
   RuntimeProtocolError,
   RuntimeUpdateError,
   SteerRejectedError,
+  ThreadInUseError,
   UnsupportedFeatureError,
   type RuntimeUpdateFailure,
 } from "./errors.ts";

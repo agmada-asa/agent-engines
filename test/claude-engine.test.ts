@@ -281,9 +281,10 @@ test("an interrupt Claude ignored because it had not read the prompt yet is sent
   await until(() => queries[0].inputs.length === 1);
   await turn.steer("And this");
   await until(() => queries[0].inputs.length === 2);
-  await turn.interrupt();
-  assert.equal(interrupts, 1);
+  const stopping = turn.interrupt();
+  await until(() => interrupts === 1);
   queries[0].emit({ type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m" } } });
+  await stopping;
   const result = await turn.result;
   assert.equal(result.status, "interrupted");
   assert.equal(interrupts, 2);
@@ -361,8 +362,10 @@ test("a prompt Claude would not give back but then starts is interrupted when it
   const thread = await engine.startThread({ cwd: "/tmp" });
   const turn = thread.run("Stop me");
   await until(() => queries[0].inputs.length === 1);
-  await turn.interrupt();
+  const stopping = turn.interrupt();
+  await until(() => queries[0].calls.some((call) => call.method === "cancelAsyncMessage"));
   queries[0].emit({ type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m" } } });
+  await stopping;
   const result = await turn.result;
   assert.equal(result.status, "interrupted");
   assert.equal(queries[0].calls.filter((call) => call.method === "interrupt").length, 2);
@@ -767,7 +770,7 @@ test("a model Claude Code picked instead of the requested one fails the turn as 
   const thread = await engine.startThread({ cwd: "/tmp", model: "claude-haiku-5-5" });
   const result = await thread.run("Hi").result;
   assert.equal(result.status, "failed");
-  assert.deepEqual(result.error, { kind: "model", message: "Claude Code selected claude-other; claude-haiku-5-5 was requested." });
+  assert.deepEqual(result.error, { kind: "model", message: "Claude Code selected claude-other; claude-haiku-5-5 was requested.", retryable: false });
   await engine.close();
 });
 
@@ -784,7 +787,7 @@ test("a mid-turn switch to a model outside fallbackModels fails the turn as a mo
   const thread = await engine.startThread({ cwd: "/tmp", model: "claude-haiku-5-5", fallbackModels: ["claude-fallback"] });
   const unlisted = await thread.run("Hi").result;
   assert.equal(unlisted.status, "failed");
-  assert.deepEqual(unlisted.error, { kind: "model", message: "Claude selected claude-other; claude-haiku-5-5 was requested." });
+  assert.deepEqual(unlisted.error, { kind: "model", message: "Claude selected claude-other; claude-haiku-5-5 was requested.", retryable: false });
   const listed = await thread.run("Hi, listed").result;
   assert.equal(listed.status, "completed");
   await engine.close();

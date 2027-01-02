@@ -17,8 +17,9 @@ Support varies by runtime. See [Capabilities](/runtimes/capabilities) for the co
 ## Shell and background tasks
 
 - `shell(command)` (Codex) runs a command as the user, unsandboxed, and it shows in the thread like the agent's own.
-- `tasks()` lists background work still running: Codex's background terminals, and Claude's background shells, monitors and subagents.
-- `stopTask(id)` stops one.
+- `tasks()` lists background work still running: Codex's background terminals and running subagents, and Claude's background shells, monitors and subagents.
+- `stopTask(id)` stops one. Stopping a Codex subagent also stops its commands.
+- `pendingWork()` lists everything still going on the thread, and whether closing it would lose it. See [Before closing a thread](/guide/steer-and-stop#before-closing-a-thread).
 
 ## MCP servers
 

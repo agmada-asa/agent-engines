@@ -11,7 +11,7 @@ hero:
 highlights:
   - icon: messages-square
     title: Threads and turns
-    details: Start, resume, fork and rewind conversations. Steer or interrupt a turn while it runs.
+    details: Start, resume, fork and rewind conversations. Steer a turn while it runs, and stop it for certain.
     link: /guide/threads
   - icon: activity
     title: One event stream

@@ -45,7 +45,7 @@ for await (const event of turn) {
     await event.request.respond({ decision: "allow" });
   }
 }
-const result = await turn.result; // { status: "completed" | "interrupted" | "failed", text, usage, error }
+const result = await turn.result; // { status: "completed" | "interrupted" | "failed", text, usage, error, threadState, prompt }
 
 // Save thread.id. Later, in the same cwd:
 const again = await engine.resumeThread(thread.id, { cwd: "/path/to/workspace" });
@@ -56,9 +56,11 @@ const again = await engine.resumeThread(thread.id, { cwd: "/path/to/workspace" }
 ## Control a running turn
 
 - `turn.steer("…")` adds a message to a running turn.
-- `turn.interrupt()` stops it.
+- `turn.interrupt()` stops it, with the subagents it started.
 - `thread.compact()` compacts the context as a turn of its own.
 - `engine.deleteThread(id, { cwd })` removes what the runtime keeps of a thread on disk, subagents included.
+
+[Steer, stop and carry on](/guide/steer-and-stop) has what became of a steer, how far a stop reaches, and when it's safe to close a thread.
 
 ## Use an ACP agent
 

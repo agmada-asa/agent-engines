@@ -30,6 +30,8 @@ import type {
   TurnError,
 } from "../types.ts";
 import { hunksDiff, wholeFileDiff } from "../diff.ts";
+import { turnFailure } from "../errors.ts";
+import { ClaudeWakeups } from "./wakeups.ts";
 
 type Json = Record<string, any>;
 
@@ -169,7 +171,7 @@ function todoSteps(input: unknown): PlanStep[] | undefined {
 }
 
 /** Friendly names for the task types the SDK documents; anything else keeps its own name. */
-const TASK_KINDS: Readonly<Record<string, string>> = { local_bash: "shell", local_workflow: "workflow", mcp_task: "mcp" };
+const TASK_KINDS: Readonly<Record<string, string>> = { local_agent: "subagent", local_bash: "shell", local_workflow: "workflow", mcp_task: "mcp" };
 
 /** A task's usage counters in the neutral shape. */
 function taskUsage(usage: Json | undefined): TaskUsage | undefined {
@@ -203,21 +205,21 @@ export function classifyClaudeError(message: string, assistantError: string | un
   const resetsAt = limit?.status === "rejected" ? limit.resetsAt : undefined;
   // Explicit errors take precedence over an earlier allowance report.
   if (assistantError === "authentication_failed" || assistantError === "oauth_org_not_allowed" || assistantError === "billing_error" || /not logged in|please run \/login|invalid api key/iu.test(text)) {
-    return { kind: "auth", message: text };
+    return turnFailure("auth", text);
   }
-  if (/prompt is too long|context window|context length/iu.test(text)) return { kind: "context-window", message: text };
-  if (assistantError === "overloaded" || /\boverloaded\b|\b529\b/iu.test(text)) return { kind: "rate-limit", message: text };
+  if (/prompt is too long|context window|context length/iu.test(text)) return turnFailure("context-window", text);
+  if (assistantError === "overloaded" || /\boverloaded\b|\b529\b/iu.test(text)) return turnFailure("rate-limit", text);
   if (/\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE)\b|fetch failed|socket hang up|can'?t reach the api|check your internet|network (?:error|is unreachable)|connection (?:error|reset|refused|closed|lost|dropped)|stream (?:disconnected|closed|ended) before|error sending request|\btimed? ?out\b|\btimeout\b|repeated api errors|bad gateway|service unavailable|gateway time-?out|internal server error|\b(?:api error|status|http)\b\D{0,12}\b(?:500|502|503|504)\b/iu.test(text)) {
-    return { kind: "connection", message: text };
+    return turnFailure("connection", text);
   }
   const errorText = text.trim().replace(/^API Error:\s*/iu, "");
   const usageText = USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => errorText.startsWith(prefix) && !/^ rate[ _-]?limit\b/iu.test(errorText.slice(prefix.length)));
   if (limit?.status === "rejected" || usageText || USAGE_LIMIT_TEXT.test(errorText)) {
-    return { kind: "usage-limit", message: text, ...(resetsAt ? { resetsAt } : {}) };
+    return turnFailure("usage-limit", text, resetsAt);
   }
   // The SDK also uses rate_limit for transient 429s, including "not your usage limit".
-  if (assistantError === "rate_limit" || /\brate[ _-]?limit|\b429\b|too many requests/iu.test(text)) return { kind: "rate-limit", message: text };
-  return { kind: "other", message: text };
+  if (assistantError === "rate_limit" || /\brate[ _-]?limit|\b429\b|too many requests/iu.test(text)) return turnFailure("rate-limit", text);
+  return turnFailure("other", text);
 }
 
 /** SDK messages for one Claude session, as neutral events. */
@@ -240,7 +242,9 @@ export class ClaudeNormalizer {
   /** What each task and subagent is, for `Thread.tasks`. */
   private readonly taskInfo = new Map<string, TaskInfo>();
   /** Claude's own list of live background tasks, whole each time; undefined until this process sends one. */
-  private background?: Array<{ id: string; description: string; ambient: boolean }>;
+  private background?: Array<{ id: string; kind: string; description: string; ambient: boolean }>;
+  /** When the session will start a turn by itself. */
+  readonly wakeups = new ClaudeWakeups();
   /** MCP servers the session may have, by name, to tell a server's name from its tool's. */
   readonly mcpServers = new Set<string>();
   /** message id → block index → item id, for streamed blocks. */
@@ -269,7 +273,7 @@ export class ClaudeNormalizer {
    * may. Claude's list is used once it has sent one, since a task whose end was
    * missed can't linger there. Watchers it calls ambient are no work.
    */
-  backgroundWork(): Array<{ id: string; description: string }> {
+  backgroundWork(): Array<{ id: string; kind: string; description: string }> {
     const running = this.runningTasks();
     if (!this.background) return running;
     return this.background.filter((task) => !task.ambient && (!this.taskInfo.has(task.id) || running.some(({ id }) => id === task.id)));
@@ -281,6 +285,7 @@ export class ClaudeNormalizer {
    */
   processEnded(turnId: string): AgentEvent[] {
     this.background = undefined;
+    this.wakeups.processEnded();
     const base = { threadId: this.threadId, turnId };
     const open = [...this.tasks.keys(), ...this.subagents].filter((id) => !this.endedTasks.has(id) && !this.endedSubagents.has(id));
     return open.flatMap((id) => {
@@ -436,6 +441,7 @@ export class ClaudeNormalizer {
         const change = fileChange(tool, record(m.tool_use_result));
         if (change) events.push({ ...base, type: "file.changed", itemId: id, changes: [change] });
       }
+      if (!isError) this.wakeups.toolResult(tool.name, tool.input, m.tool_use_result);
       this.tools.delete(id);
     }
     return events;
@@ -497,7 +503,9 @@ export class ClaudeNormalizer {
       case "task_notification":
         return this.ended(m, base);
       case "background_tasks_changed":
-        this.background = (Array.isArray(m.tasks) ? m.tasks : []).map((task: Json) => ({ id: String(task.task_id), description: String(task.description ?? ""), ambient: task.ambient === true }));
+        this.background = (Array.isArray(m.tasks) ? m.tasks : []).map((task: Json) => ({
+          id: String(task.task_id), kind: TASK_KINDS[task.task_type] ?? String(task.task_type ?? "task"), description: String(task.description ?? ""), ambient: task.ambient === true,
+        }));
         return [];
       case "compact_boundary": {
         const meta = record(m.compact_metadata) ?? {};

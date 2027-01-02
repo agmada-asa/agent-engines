@@ -23,18 +23,18 @@ description: Every method on Engine, Thread and Turn, plus errors, presets, help
 
 | Area | Methods |
 | --- | --- |
-| Turns | `run(input, { model, effort, fastMode, serviceTier, access, mode, outputSchema })`, `compact()`, `review()`, `activeTurn`, `lastTurn()`, `interruptTurn(turnId)`, `subscribe(listener)` |
+| Turns | `run(input, { model, effort, fastMode, serviceTier, access, mode, outputSchema })`, `compact()`, `review()`, `activeTurn`, `lastTurn()`, `interruptTurn(turnId, { forceAfterMs, scope })`, `subscribe(listener)` |
 | History | `history()`, `rewind(beforeTurnId, { files })`, `rename()`, `export()`, `contextUsage()`, `subagentTranscript(agentId)` |
-| Work | `setGoal()`, `goal()`, `clearGoal()`, `shell()`, `tasks()`, `stopTask()` |
+| Work | `setGoal()`, `goal()`, `clearGoal()`, `shell()`, `tasks()`, `stopTask()`, `pendingWork()` |
 | MCP and extensions | `mcpStatus()`, `setMcpServers()`, `reconnectMcp()`, `toggleMcp()`, `mcpLogin()`, `readMcpResource()`, `reloadSkills()`, `reloadPlugins()` |
 | Settings | `settings()` and `setSetting(id, value)` (ACP) for the session settings the agent lists |
-| Other | `realtime()` for a live voice or text session, and `close()` |
+| Other | `planChange(options)`, `realtime()` for a live voice or text session, and `close()` |
 
 ## `Turn`
 
-A turn is an async iterable of `AgentEvent`s, plus `id`, `steer()`, `interrupt()` and `result`. `result` never rejects.
+A turn is an async iterable of `AgentEvent`s, plus `id`, `steer()`, `interrupt()` and `result`. `result` never rejects. [Steer, stop and carry on](/guide/steer-and-stop) covers `steer()`'s outcomes, `interrupt({ forceAfterMs, scope })`, and the `threadState` and `prompt` on a result.
 
-On Claude, `interrupt()` also takes back the turn's steers that haven't run yet. If Claude has already started one, it runs as a new turn, and the interrupted turn gets a `warning` notice saying so. If Claude neither gives back the turn's own prompt nor starts it, the turn ends as `interrupted` after `ClaudeEngineOptions.interruptGraceMs` (15 seconds by default).
+On Claude, `interrupt()` also takes back the turn's steers that haven't run yet. If Claude has already started one, it runs as a new turn, and the interrupted turn gets a `warning` notice saying so. If Claude neither gives back the turn's own prompt nor starts it, the turn ends as `interrupted` after `ClaudeEngineOptions.interruptGraceMs` (8 seconds by default).
 
 For Codex, `ModelInfo.serviceTiers` lists `ServiceTierInfo` entries. `Thread.serviceTier` and `TurnResult.serviceTier` use `ServiceTierSelection` to distinguish requested and acknowledged settings. See [speed tiers](/guide/models#requested-and-accepted-tiers) for the scope and confirmation limits.
 
@@ -55,6 +55,7 @@ See [Events](/guide/events). Events from a subagent carry its `agentId`.
 - `RuntimeProtocolError`
 - `RuntimeUpdateError`
 - `SteerRejectedError`
+- `ThreadInUseError`, with the `threadId`
 - `UnsupportedFeatureError`
 
 ## Presets

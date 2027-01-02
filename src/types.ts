@@ -109,6 +109,10 @@ export interface Capabilities {
   provider: ProviderId;
   /** `Turn.steer` adds to a running turn. */
   steer: boolean;
+  /** The runtime says when a steer is read. When false, a steer's outcome can be `unknown`. */
+  steerReceipts: boolean;
+  /** `InterruptOptions.scope` values the runtime can do. */
+  stopScopes: StopScope[];
   /** `Thread.compact`. */
   compact: boolean;
   /** `Engine.forkThread`. */
@@ -154,6 +158,8 @@ export interface Capabilities {
   listTasks: boolean;
   /** `Thread.stopTask`. */
   stopTask: boolean;
+  /** `Thread.pendingWork`. */
+  pendingWork: boolean;
   /** Live MCP management on a thread. */
   mcp: { setServers: boolean; reconnect: boolean; toggle: boolean; login: boolean; readResource: boolean };
   /** `Engine.updateRuntime`. Whether this install can be moved is `RuntimeVersionStatus.canUpdate`. */
@@ -682,6 +688,14 @@ export interface ThreadOptions {
    * (Claude). Each costs a small model call, so it is off unless asked for.
    */
   progressSummaries?: boolean;
+  /** This thread's defaults for `Turn.interrupt` and `Thread.interruptTurn`. */
+  interrupt?: InterruptOptions;
+  /**
+   * Longest opening the thread may take, the first time and whenever it has to
+   * be reopened. Past it, opening fails with `RuntimeConnectionError`. Time spent
+   * signing in to an ACP agent doesn't count. Defaults to 60 seconds.
+   */
+  openTimeoutMs?: number;
   /** Codex-only settings, passed through. */
   codex?: CodexThreadOptions;
   /** Claude-only settings, passed through to the SDK's `query` options. */
@@ -802,6 +816,79 @@ export interface TurnOptions {
    * turn fails if that would stop background work.
    */
   outputSchema?: Record<string, unknown> | null;
+}
+
+/** How Stop behaves. Set an app's defaults in `ThreadOptions.interrupt`; a call's own options win, one by one. */
+export interface InterruptOptions {
+  /**
+   * How long the runtime has to confirm. After that the turn ends as
+   * `interrupted` anyway, and the runtime's process is replaced, which also ends
+   * the background work in it. A process that other threads are busy on is
+   * replaced only if it has stopped responding; `TurnEnding.threadState` says what
+   * that means for this thread. Defaults to 10 seconds. 0 forces at once, and
+   * `Infinity` waits for as long as it takes.
+   */
+  forceAfterMs?: number;
+  /**
+   * What stops. `turn`: only the turn. Background subagents carry on, and on Codex
+   * so do all its subagents and commands. `work`: the turn, the thread's subagents
+   * and, on Codex, the commands the turn started. `all`: every background task as
+   * well. Defaults to `work`. `Capabilities.stopScopes` lists what a runtime can do.
+   */
+  scope?: StopScope;
+}
+
+/** How far Stop reaches; see `InterruptOptions.scope`. */
+export type StopScope = "turn" | "work" | "all";
+
+/** A message a runtime has taken into a running turn. */
+export interface Steer {
+  /** Carried by this steer's `steer.updated` events. On Claude, also the ID of the turn it starts, when it starts one. */
+  readonly id: string;
+  /** What became of it. Settles by the time the turn ends, and never rejects. */
+  readonly outcome: Promise<SteerOutcome>;
+}
+
+/**
+ * What became of a steer.
+ *
+ * - `read`: the model has been given it.
+ * - `held`: not read, but the runtime kept it and will give it to the model later. Don't send it again.
+ * - `dropped`: not read, and it won't be. Send it again if it still matters.
+ * - `unknown`: the runtime took it and can't say more.
+ */
+export type SteerOutcome = "read" | "held" | "dropped" | "unknown";
+
+/** What moving a thread to other options would take, and what it would cost. */
+export interface ChangePlan {
+  /**
+   * - `none`: nothing differs.
+   * - `live`: pass the change to `run`.
+   * - `restart`: pass it to `run`, which restarts the runtime's process first.
+   * - `reopen`: close the thread and resume it with the new options.
+   * - `new-thread`: this runtime can't change it on a saved thread. Start one with `seed: await thread.export()`.
+   * - `refused`: this runtime can't do it at all.
+   */
+  how: "none" | "live" | "restart" | "reopen" | "new-thread" | "refused";
+  /** The options that decided `how`. */
+  because: Array<keyof ThreadOptions>;
+  /** Work the change would end. Empty when it costs nothing. */
+  blockedBy: PendingWork[];
+}
+
+/** Something still going on a thread, or due to start by itself. */
+export interface PendingWork {
+  id: string;
+  /** `turn`, `steer` (a `held` one), `wakeup`, `goal`, or a `TaskInfo.kind` (`shell`, `subagent`, `monitor`…). */
+  kind: string;
+  description: string;
+  /** For a `wakeup`: when it next runs, when the runtime says. */
+  due?: Date;
+  /**
+   * Closing the thread loses it. False for what waits until the thread is next open (a goal, a repeating
+   * schedule), and for Codex's subagents and their commands, which carry on until the engine closes.
+   */
+  lostOnClose: boolean;
 }
 
 /** What a code review looks at. */
@@ -940,9 +1027,10 @@ export interface Thread {
    * Asks the runtime to stop a turn by ID, including one this object did not
    * start: after a restart, `lastTurn()` can report a Codex turn still `running`.
    * Claude stops its active turn when the ID matches; a turn from an earlier
-   * process cannot still be running, so anything else is a no-op.
+   * process cannot still be running, so anything else is a no-op. Resolves once the
+   * turn has ended or, for one this object did not start, once the runtime confirms.
    */
-  interruptTurn(turnId: string): Promise<void>;
+  interruptTurn(turnId: string, options?: InterruptOptions): Promise<void>;
   /** The MCP servers this thread loaded, their state and tool names. No model call. */
   mcpStatus(): Promise<McpServerState[]>;
   /**
@@ -969,7 +1057,22 @@ export interface Thread {
   shell(command: string, options?: { timeoutMs?: number }): Promise<void>;
   /** Background tasks still running: shells, monitors, subagents. */
   tasks(): Promise<TaskInfo[]>;
+  /** Stops one of `tasks()`, or a subagent by its `subagentId`. Claude may start a turn to react to it. */
   stopTask(taskId: string): Promise<void>;
+  /**
+   * Everything still going on the thread: a running turn, background tasks, subagents,
+   * scheduled wakeups and an active goal. `lostOnClose` says what closing would lose.
+   * Empty means closing is safe. No model call.
+   */
+  pendingWork(): Promise<PendingWork[]>;
+  /**
+   * What moving this thread to `options` would take. Changes nothing and calls no
+   * model. Give the full options you would resume with; model, effort, tier,
+   * access and mode left out stay as they are. `title`, `seed`, `interrupt` and
+   * `openTimeoutMs` don't count, and nor do options this runtime ignores. Claude
+   * can still turn down a mode it lists, and then `run` restarts its process.
+   */
+  planChange(options: ThreadOptions): Promise<ChangePlan>;
   /** Replaces the thread's own MCP servers while it runs. */
   setMcpServers(servers: Record<string, McpServer>): Promise<McpChangeResult>;
   /** Restarts one MCP server (Codex reloads them all). */
@@ -1003,15 +1106,26 @@ export interface Turn extends AsyncIterable<AgentEvent> {
   readonly threadId: string;
   /** The turn ID, once the runtime has started the turn. */
   readonly id: Promise<string>;
-  /** Adds a message to this running turn. Throws `SteerRejectedError` when it has ended. */
-  steer(input: TurnInput): Promise<void>;
   /**
-   * Asks the runtime to stop the turn; `result` then settles with status
-   * `interrupted`. On Claude it also takes back steers still waiting to run;
-   * one Claude no longer gives back runs as a new turn, announced by a
-   * `warning` notice on the interrupted turn.
+   * Adds a message to this running turn. Resolves once the runtime has taken it,
+   * which isn't when the model reads it: that comes between steps, so after a
+   * running tool, or after a long reply is written. Where the runtime gives
+   * receipts, the turn doesn't end until every steer it took is accounted for. To
+   * redirect a reply at once, interrupt it and `run`.
+   *
+   * Throws `SteerRejectedError` when it can't go into this turn: the turn has
+   * ended, it's a compaction, or on Codex the message names a skill, which Codex
+   * loads only at the start of a turn. Nothing was delivered, so send it with `run` next.
    */
-  interrupt(): Promise<void>;
+  steer(input: TurnInput): Promise<Steer>;
+  /**
+   * Stops the turn, and as much around it as `scope` says; `result` then settles
+   * with status `interrupted`. Resolves once the turn has ended. Options left out
+   * come from `ThreadOptions.interrupt`. On Claude it also takes back steers still
+   * waiting to run; one Claude no longer gives back runs as a new turn, announced
+   * by a `warning` notice on the interrupted turn.
+   */
+  interrupt(options?: InterruptOptions): Promise<void>;
   /** Settles when the turn ends, however it ends. Never rejects. */
   readonly result: Promise<TurnResult>;
 }
@@ -1024,8 +1138,24 @@ export interface LastTurn {
   text: string;
 }
 
+/** What an app needs to know to carry on after a turn. */
+export interface TurnEnding {
+  /**
+   * `reusable`: the next `run` works, reopening the runtime's process first if it has to.
+   * `broken`: the runtime is still holding a turn that was stopped by force. Turns on this thread
+   * fail until it lets go. To carry on at once, close the engine and resume the thread on a new one.
+   */
+  threadState: "reusable" | "broken";
+  /**
+   * Whether the message that started the turn is in the thread's history. `dropped`: it isn't, so
+   * sending it again won't repeat it. `kept`: it is. `unknown`: the runtime doesn't say. A turn the
+   * agent started itself is `kept`, since there is nothing to send again.
+   */
+  prompt: "kept" | "dropped" | "unknown";
+}
+
 /** How a turn ended. */
-export interface TurnResult {
+export interface TurnResult extends TurnEnding {
   threadId: string;
   turnId: string;
   status: "completed" | "interrupted" | "failed";
@@ -1048,11 +1178,14 @@ export interface TurnResult {
  * `limit` is one of the thread's own `limits` (too many round trips, the budget spent).
  * `policy` means a safety policy or an administrator's hook blocked the request,
  * so sending it again will fail the same way. `deadline` means the turn ran past
- * the time budget the runtime gave it (Codex's `persistent` effort).
+ * the time budget the runtime gave it (Codex's `persistent` effort). `thread-in-use`
+ * means another program has the thread open (`ThreadInUseError`).
  */
 export interface TurnError {
-  kind: "usage-limit" | "rate-limit" | "context-window" | "auth" | "model" | "connection" | "limit" | "policy" | "deadline" | "other";
+  kind: "usage-limit" | "rate-limit" | "context-window" | "auth" | "model" | "connection" | "limit" | "policy" | "deadline" | "thread-in-use" | "other";
   message: string;
+  /** The same message may work if sent again later with nothing else changed. Wait for `resetsAt` when it's set. */
+  retryable: boolean;
   /** When a usage or rate limit resets, if the runtime said. */
   resetsAt?: Date;
 }
@@ -1164,6 +1297,11 @@ interface EventBase {
 export type AgentEvent = EventBase &
   (
     | { type: "turn.started" }
+    /**
+     * A steer moved on. `turnId` is the turn that took it, or for `read` the turn that read it. A `held`
+     * one can still become `read`, or `dropped` if the runtime's process ends first.
+     */
+    | { type: "steer.updated"; steerId: string; status: "accepted" | SteerOutcome }
     | { type: "text.delta"; itemId: string; delta: string; phase?: MessagePhase }
     | { type: "text.done"; itemId: string; text: string; phase?: MessagePhase }
     | { type: "reasoning.delta"; itemId: string; delta: string }
@@ -1247,8 +1385,8 @@ export type AgentEvent = EventBase &
     | { type: "realtime.audio"; audio: AudioChunk }
     | { type: "realtime.error"; message: string }
     | { type: "realtime.closed"; reason?: string }
-    | { type: "turn.completed"; status: "completed" | "interrupted"; text: string; output?: unknown; usage?: TokenUsage }
-    | { type: "turn.failed"; error: TurnError; usage?: TokenUsage }
+    | ({ type: "turn.completed"; status: "completed" | "interrupted"; text: string; output?: unknown; usage?: TokenUsage } & TurnEnding)
+    | ({ type: "turn.failed"; error: TurnError; usage?: TokenUsage } & TurnEnding)
   );
 
 /**

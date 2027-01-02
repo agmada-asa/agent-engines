@@ -4,12 +4,12 @@
  * Engines push normalised events and call `finish` exactly once.
  */
 
-import type { AgentEvent, ServiceTierSelection, Turn, TurnInput, TurnResult } from "./types.ts";
+import type { AgentEvent, InterruptOptions, ServiceTierSelection, Steer, Turn, TurnEnding, TurnInput, TurnResult } from "./types.ts";
 
 /** What an engine supplies to control its own turn. */
 export interface TurnControls {
-  steer(input: TurnInput): Promise<void>;
-  interrupt(): Promise<void>;
+  steer(input: TurnInput): Promise<Steer>;
+  interrupt(options?: InterruptOptions): Promise<void>;
 }
 
 /** Internal turn: engines push events into it and settle it. */
@@ -30,6 +30,10 @@ export class TurnHandle implements Turn {
   expectsOutput = false;
   /** Tier metadata for this turn only, never borrowed from a thread acknowledgment. */
   serviceTier?: ServiceTierSelection;
+  /** What the engine knows of the turn's own message so far: nothing has reached the runtime until it says otherwise. */
+  prompt: TurnEnding["prompt"] = "dropped";
+  /** The ID the turn's own message was sent with, on a runtime that says when it has recorded it. */
+  messageId?: string;
 
   constructor(
     readonly threadId: string,
@@ -72,12 +76,12 @@ export class TurnHandle implements Turn {
     this.wake();
   }
 
-  steer(input: TurnInput): Promise<void> {
+  steer(input: TurnInput): Promise<Steer> {
     return this.controls.steer(input);
   }
 
-  interrupt(): Promise<void> {
-    return this.controls.interrupt();
+  interrupt(options?: InterruptOptions): Promise<void> {
+    return this.controls.interrupt(options);
   }
 
   /** Iterates the turn's events. A turn can be iterated once; `result` works either way. */

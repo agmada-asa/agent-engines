@@ -19,6 +19,7 @@ What it can do comes from the agent's `initialize` answer, so `capabilities()` d
 ## What's different
 
 - **No steering.** ACP has no steering, so `steer` throws `SteerRejectedError`. There is also no compaction, rewind or structured output.
+- **Stopping.** How far a stop reaches is up to the agent, so `scope` can only be `work`. An agent that doesn't answer in time is [replaced](/guide/steer-and-stop#when-the-runtime-doesn-t-stop). ACP has no way to ask what's still running, so `pendingWork()` throws `UnsupportedFeatureError`.
 - **Permissions.** Requests surface as `request` events. `access: "full"` allows each one once without asking, `read-only` refuses, and `accept-edits` allows edits and asks about the rest. ACP has no `auto` level.
 - **Model and effort.** `model` and `effort` set the session's `model` and `thought_level` options. `fastMode` is ignored.
 - **Session settings.** `thread.settings()` lists every option the agent offers, choices and on/off toggles, and `setSetting(id, value)` changes one. A change the agent makes itself arrives as `settings.updated`.

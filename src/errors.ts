@@ -70,6 +70,14 @@ export class RuntimeUpdateError extends AgentEngineError {
   }
 }
 
+/** The thread is open in another program, such as Codex's own app or CLI, or in another engine. Close it there and try again. */
+export class ThreadInUseError extends AgentEngineError {
+  /** Creates the error for one thread. */
+  constructor(readonly threadId: string, options?: ErrorOptions) {
+    super(`Thread ${threadId} is open in another program. Close it there, then try again.`, options);
+  }
+}
+
 /** The runtime is not signed in, or is signed in a way the caller refused (an API key). */
 export class RuntimeAuthError extends AgentEngineError {}
 
@@ -88,7 +96,10 @@ export class RuntimeModelSubstitutionError extends AgentEngineError {
   }
 }
 
-/** A steer that the runtime would not add to the running turn (none running, or a compaction). */
+/**
+ * A steer that could not go into the running turn: none is running, it's a compaction, or on Codex the
+ * message names a skill. Nothing was delivered, so it's safe to send it with `run` once the turn ends.
+ */
 export class SteerRejectedError extends AgentEngineError {}
 
 /**
@@ -116,6 +127,14 @@ export class UnsupportedFeatureError extends AgentEngineError {
   }
 }
 
+/** Kinds that can pass by themselves, so the same message may work later. */
+const RETRYABLE = new Set<TurnError["kind"]>(["rate-limit", "usage-limit", "connection"]);
+
+/** A `TurnError`, retryable when its kind is one that passes by itself. */
+export function turnFailure(kind: TurnError["kind"], message: string, resetsAt?: Date): TurnError {
+  return { kind, message, retryable: RETRYABLE.has(kind), ...(resetsAt ? { resetsAt } : {}) };
+}
+
 /**
  * The `TurnError` for an error that ended a turn, sorted the same way on every runtime, so an
  * app can offer a sign-in, a model change or a wait for the connection whichever runtime failed.
@@ -124,7 +143,8 @@ export function turnError(error: unknown): TurnError {
   const message = error instanceof Error ? error.message : String(error);
   const kind = error instanceof RuntimeAuthError ? "auth"
     : error instanceof RuntimeConnectionError ? "connection"
+    : error instanceof ThreadInUseError ? "thread-in-use"
     : error instanceof RuntimeModelUnavailableError || error instanceof RuntimeModelSubstitutionError ? "model"
     : "other";
-  return { kind, message };
+  return turnFailure(kind, message);
 }
