@@ -646,7 +646,10 @@ export interface ThreadOptions {
   access?: Access;
   /** `plan` to research and propose before changing anything. Defaults to `default`. */
   mode?: ThreadMode;
-  /** Extra instructions: Codex developer instructions, appended to Claude's system prompt. */
+  /**
+   * Extra instructions: Codex developer instructions, appended to Claude's system prompt. They stay with the
+   * thread: resuming or forking it with others doesn't change them.
+   */
   instructions?: string;
   mcpServers?: Record<string, McpServer>;
   /** Extra environment for the agent's tools (Claude); Codex takes env on the engine. */
@@ -755,7 +758,7 @@ export interface ClaudeThreadOptions {
   strictMcpConfig?: boolean;
   /** Skills to load, `"all"`, or `[]` for none. */
   skills?: string[] | "all";
-  /** Replaces the system prompt instead of appending `instructions` to Claude Code's own. */
+  /** Replaces the system prompt instead of appending `instructions` to Claude Code's own. It stays with the thread, as they do. */
   systemPrompt?: string;
   /** Claude Code executable; defaults to the binary the SDK bundles. */
   executable?: string;
@@ -870,7 +873,7 @@ export interface ChangePlan {
    * - `refused`: this runtime can't do it at all.
    */
   how: "none" | "live" | "restart" | "reopen" | "new-thread" | "refused";
-  /** The options that decided `how`. */
+  /** The options that decided `how`. Others can differ too, and need less. */
   because: Array<keyof ThreadOptions>;
   /** Work the change would end. Empty when it costs nothing. */
   blockedBy: PendingWork[];

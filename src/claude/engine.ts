@@ -44,7 +44,7 @@ import {
   turnFailure,
 } from "../errors.ts";
 import { CLAUDE_CODE_MIN_VERSION } from "../compat.ts";
-import { OpenDeadline, SteerLedger, changedOptions, costliest, endWithin, optionKeys, stopSettings, valueKey } from "../lifecycle.ts";
+import { OpenDeadline, SteerLedger, changedOptions, costliest, endWithin, optionChanged, optionKeys, stopSettings, valueKey } from "../lifecycle.ts";
 import { checkMinimumVersion } from "../versions.ts";
 import { claudeSessionVersion, runtimeVersion, updateRuntime } from "../runtime-updates.ts";
 import { attachedFilesNote, isTextMedia, localFileSearch, mediaTypeOf, readFileInput, saveAttachment } from "../files.ts";
@@ -867,8 +867,19 @@ function permissionModeFor(access: Access | undefined, mode: ThreadMode | undefi
   }
 }
 
+/** The system prompt `claude` options give, if they do: a whole one, or the agent that answers in the thread. */
+function claudePrompt({ claude }: ThreadOptions): unknown[] {
+  return [claude?.extra?.systemPrompt ?? claude?.systemPrompt, claude?.extra?.agent];
+}
+
+/** The system prompt a thread starts with. `instructions` are only part of Claude Code's own. */
+function systemPrompt(options: ThreadOptions): unknown {
+  const { instructions } = options;
+  return claudePrompt(options)[0] ?? { type: "preset", preset: "claude_code", ...(instructions ? { append: instructions } : {}) };
+}
+
 /** Options `planChange` settles itself, and `codex`, which Claude ignores. */
-const PLANNED_APART = new Set<keyof ThreadOptions>(["model", "effort", "fastMode", "mode", "access", "outputSchema", "serviceTier", "cwd", "codex"]);
+const PLANNED_APART = new Set<keyof ThreadOptions>(["model", "effort", "fastMode", "mode", "access", "outputSchema", "serviceTier", "cwd", "codex", "instructions", "claude"]);
 
 /** What Stop can do here. */
 const STOP = { name: "Claude", scopes: CLAUDE_CAPABILITIES.stopScopes };
@@ -944,6 +955,8 @@ class ClaudeThread implements Thread {
   private leaving?: Promise<void>;
   /** The options as they were when the thread opened, for `planChange`. */
   private openedWith: ReturnType<typeof optionKeys>;
+  /** The thread's system prompt when it opened: all of it, and what of it came from `claude`. */
+  private readonly openedPrompt: { whole: string; claude: string };
   /** The thread's own MCP servers, which a later process has to start with too. */
   private mcpServers?: Record<string, McpServer>;
   /** The output schema the running process was started with, as JSON; empty for none. */
@@ -981,6 +994,7 @@ class ClaudeThread implements Thread {
     this.normalizer = new ClaudeNormalizer(id);
     this.steers = new SteerLedger((steerId, status, turnId) => this.dispatch({ threadId: id, turnId, type: "steer.updated", steerId, status }));
     this.openedWith = optionKeys(options);
+    this.openedPrompt = { whole: valueKey(systemPrompt(options)), claude: valueKey(claudePrompt(options)) };
     this.prompted = resumed;
     this.model = options.model;
     this.effort = options.effort;
@@ -1185,6 +1199,14 @@ class ClaudeThread implements Thread {
     if ((options.outputSchema ? JSON.stringify(options.outputSchema) : "") !== this.processSchema) changes.push(["outputSchema", this.query ? "restart" : "live"]);
     if (options.serviceTier !== undefined) changes.push(["serviceTier", "refused"]);
     if (options.cwd !== this.options.cwd) changes.push(["cwd", "new-thread"]);
+    // Claude Code records a session's system prompt with its first request and uses that one from then on,
+    // whatever it's resumed with, unless it's told not to.
+    const prompt = systemPrompt(options);
+    const newPrompt = (prompt as { snapshot?: unknown }).snapshot === false ? "reopen" : "new-thread";
+    const claudeChanged = valueKey(claudePrompt(options)) !== this.openedPrompt.claude;
+    if (optionChanged(this.openedWith, options, "claude")) changes.push(["claude", claudeChanged ? newPrompt : "reopen"]);
+    // Claude isn't given instructions when there's a whole prompt, so then they don't count.
+    if (!claudeChanged && valueKey(prompt) !== this.openedPrompt.whole) changes.push(["instructions", newPrompt]);
     for (const name of changedOptions(this.openedWith, options, PLANNED_APART)) changes.push([name, "reopen"]);
     const plan = costliest(changes);
     const ends = plan.how === "restart" || plan.how === "reopen";
@@ -1954,7 +1976,7 @@ class ClaudeThread implements Thread {
       ...(this.effort ? { effort: this.effort as Options["effort"] } : {}),
       // So that Stop ends only what its `scope` says; without it, Claude stops background subagents too.
       perTaskStopAffordance: true,
-      systemPrompt: claude.systemPrompt ?? { type: "preset", preset: "claude_code", ...(options.instructions ? { append: options.instructions } : {}) },
+      systemPrompt: systemPrompt(options),
       ...(permissionMode ? { permissionMode } : {}),
       // Bypass needs the launch flag even while plan mode is on, so leaving plan mode can return to it.
       ...(access === "full" || permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
