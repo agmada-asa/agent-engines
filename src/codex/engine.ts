@@ -721,6 +721,7 @@ export class CodexEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const thread of this.threads) thread.processEnding();
     await closeThreads(this.threads);
     // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
     this.stopping?.abort();
@@ -1169,7 +1170,7 @@ class CodexThread implements Thread {
       };
       response = await client.request<ThreadStartResponse>("thread/start", params);
       this.id = response.thread.id;
-      this.normalizer = new CodexNormalizer(this.id);
+      this.normalizer = new CodexNormalizer(this.id, { fresh: true });
     } else {
       const params: ThreadResumeParams = { threadId: this.id, ...shared, excludeTurns: true };
       response = await client.request<ThreadStartResponse>("thread/resume", params);
@@ -1526,6 +1527,11 @@ class CodexThread implements Thread {
   /** @internal Another handle, or this one, dropped turns from the thread. */
   rewound(): void {
     this.normalizer.rewound();
+  }
+
+  /** @internal The engine is about to stop the app-server: reports the subagents that stop with it. */
+  processEnding(): void {
+    for (const event of this.normalizer.connectionLost().events) this.dispatch(event);
   }
 
   /** @internal The connection dropped: fail the running turn and reload on next use. */

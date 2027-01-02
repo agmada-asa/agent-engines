@@ -49,49 +49,70 @@ export function codexUsage(tokenUsage: Json | undefined, part: "total" | "last" 
   };
 }
 
-/** Items that aren't the model's answer to a call, so finishing one doesn't mean a call was counted. */
-const NOT_MODEL_OUTPUT = new Set(["userMessage", "contextCompaction"]);
-
 /**
  * What each turn used. Codex reports running totals, for the main thread and for
- * each subagent's own, and repeats the latest when nothing new was counted: as a
- * thread is resumed, when a turn is stopped, before a compaction. So each report
- * counts for what it adds to the one before. After a fork or a rewind there is no
- * report of where the thread now stands. The first one in a turn then counts its
- * last model call, unless the model has finished nothing yet: that is a repeat.
+ * each subagent's own, so each report counts for what it adds to the one before.
+ * It repeats the latest, adding nothing, as a thread is resumed, as a compaction
+ * starts, and as a turn is stopped or runs into the usage limit.
+ *
+ * After a fork or a rewind nothing says where the thread's total stands. The first
+ * report of a turn then counts its last model call, unless it is such a repeat:
+ * one inside a compaction, or the only one of a turn that ended in one of those ways.
  */
 class TurnTokens {
   /** Each thread's last reported total. */
   private readonly totals = new Map<string, TokenUsage>();
-  /** Threads with a turn running, and whether the model has finished an item in it. */
-  private readonly running = new Map<string, boolean>();
+  /** Threads with a turn running. */
+  private readonly running = new Set<string>();
+  /** Threads compacting, until their first report. */
+  private readonly compacting = new Set<string>();
+  /** By thread, a first report that was counted and could still prove to be a repeat. */
+  private readonly unsure = new Map<string, TokenUsage>();
   private spent?: TokenUsage;
 
+  /** A thread with nothing in it yet. */
+  threadStarted(threadId: string): void {
+    this.totals.set(threadId, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 });
+  }
+
   turnStarted(threadId: string): void {
-    this.running.set(threadId, false);
+    this.running.add(threadId);
   }
 
-  turnEnded(threadId: string): void {
+  /** `repeats` when the turn ended in a way that has Codex repeat its last report. */
+  turnEnded(threadId: string, repeats: boolean): void {
+    const unsure = this.unsure.get(threadId);
+    if (repeats && unsure && this.spent) {
+      const rest = subtractUsage(this.spent, unsure);
+      this.spent = rest.totalTokens ? rest : undefined;
+    }
+    this.unsure.delete(threadId);
     this.running.delete(threadId);
+    this.compacting.delete(threadId);
   }
 
-  itemCompleted(threadId: string, type: unknown): void {
-    if (this.running.has(threadId) && !NOT_MODEL_OUTPUT.has(String(type))) this.running.set(threadId, true);
+  compactionStarted(threadId: string): void {
+    this.compacting.add(threadId);
   }
 
-  /** Records a report. Returns the turn's tokens so far when it added any. */
+  /** Records a report. Returns the turn's tokens so far when it surely added some. */
   report(threadId: string, tokenUsage: Json | undefined): TokenUsage | undefined {
     const total = codexUsage(tokenUsage);
     if (!total) return undefined;
     const before = this.totals.get(threadId);
     this.totals.set(threadId, total);
+    const repeat = this.compacting.delete(threadId);
     // Outside a turn it only says where the thread stands.
     if (!this.running.has(threadId)) return undefined;
     const known = before !== undefined && before.totalTokens <= total.totalTokens;
-    const added = known ? subtractUsage(total, before) : this.running.get(threadId) ? codexUsage(tokenUsage, "last") : undefined;
+    const added = known ? subtractUsage(total, before) : repeat ? undefined : codexUsage(tokenUsage, "last");
+    // A second report settles the first: a repeat comes alone.
+    this.unsure.delete(threadId);
     if (!added?.totalTokens) return undefined;
     this.spent = addUsage(this.spent, added);
-    return this.spent;
+    if (known) return this.spent;
+    this.unsure.set(threadId, added);
+    return undefined;
   }
 
   /** The tokens counted since this was last called, if any. */
@@ -110,6 +131,8 @@ class TurnTokens {
   reset(): void {
     this.totals.clear();
     this.running.clear();
+    this.compacting.clear();
+    this.unsure.clear();
   }
 }
 
@@ -382,7 +405,10 @@ export class CodexNormalizer {
   /** Tokens in the context after the last model call, and the window's size. */
   context?: { usedTokens: number; maxTokens?: number };
 
-  constructor(readonly threadId: string) {}
+  /** `fresh` for a thread that was just started, rather than resumed or forked. */
+  constructor(readonly threadId: string, options: { fresh?: boolean } = {}) {
+    if (options.fresh) this.tokens.threadStarted(threadId);
+  }
 
   /** Subagent thread IDs seen so far, so the engine can route and delete them. */
   get subagentIds(): string[] {
@@ -484,9 +510,9 @@ export class CodexNormalizer {
       }
       // Codex 0.177 times the item on the notification, and on the item only when it recorded one.
       case "item/started":
+        if (record(p.item)?.type === "contextCompaction") this.tokens.compactionStarted(String(p.threadId));
         return this.itemStarted(record(p.item) ?? {}, base(p.turnId), time(record(p.item)?.startedAtMs) ?? time(p.startedAtMs));
       case "item/completed":
-        this.tokens.itemCompleted(String(p.threadId), record(p.item)?.type);
         return this.itemCompleted(record(p.item) ?? {}, base(p.turnId), agentId, time(record(p.item)?.completedAtMs) ?? time(p.completedAtMs));
       case "thread/tokenUsage/updated": {
         const usage = this.tokens.report(String(p.threadId), record(p.tokenUsage));
@@ -511,9 +537,12 @@ export class CodexNormalizer {
         if (!agentId && typeof p.turnId === "string") this.turnErrors.set(p.turnId, record(p.error) ?? {});
         return [];
       }
-      case "turn/completed":
-        this.tokens.turnEnded(String(p.threadId));
-        return agentId ? [] : this.turnCompleted(record(p.turn) ?? {});
+      case "turn/completed": {
+        const turn = record(p.turn) ?? {};
+        const error = record(turn.error) ?? this.turnErrors.get(String(turn.id));
+        this.tokens.turnEnded(String(p.threadId), turn.status === "interrupted" || (turn.status === "failed" && classifyCodexError(error).kind === "usage-limit"));
+        return agentId ? [] : this.turnCompleted(turn);
+      }
       case "hook/started": {
         const run = record(p.run) ?? {};
         return [{ ...base(p.turnId), type: "hook.started", hookId: String(run.id), event: String(run.eventName ?? ""), ...(typeof run.sourcePath === "string" ? { name: run.sourcePath } : {}) }];

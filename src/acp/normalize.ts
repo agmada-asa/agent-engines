@@ -128,8 +128,8 @@ export function acpUsage(value: unknown): TokenUsage | undefined {
   const thought = count("thoughtTokens");
   const cached = count("cachedReadTokens");
   const total = count("totalTokens");
-  const withCache = input + cached + count("cachedWriteTokens");
-  const inputTokens = total && withCache + output > total ? input : withCache;
+  const cache = cached + count("cachedWriteTokens");
+  const inputTokens = input >= cache && total && input + cache + output > total ? input : input + cache;
   // What the total has beyond the input is output, thinking included. Without a total that adds up, the count stands.
   const outputTokens = total - inputTokens === output + thought ? output + thought : output;
   return { inputTokens, cachedInputTokens: cached, outputTokens, reasoningOutputTokens: thought, totalTokens: inputTokens + outputTokens };
@@ -145,12 +145,12 @@ const QUOTA_EXCEEDED = -32003;
 const QUOTA_TEXT = new RegExp(
   [
     String.raw`\b(?:quota|usage limit|credits?|balance) (?:(?:is|are|was|were|has been|have been) )?(?:exceeded|exhausted|reached|depleted|used up)\b`,
-    String.raw`\b(?:exceeded|exhausted|reached|hit|used up|out of|over) (?:\w+ ){0,3}(?:quota|usage limit|credits)\b`,
+    String.raw`\b(?:exceeded|exhausted|reached|hit|used up|out of|over) (?:(?:all|of|your|the|this|its|current|available|remaining|free|plan|tier|account|model|daily|weekly|monthly|\d+-hour)(?:'s)? )*(?:quota|usage limit|credits)\b`,
     String.raw`\binsufficient[ _](?:quota|credits?|balance|funds)\b`,
   ].join("|"),
   "iu",
 );
-const SHORT_LIMIT_TEXT = /\bper[ -]?(?:second|minute)\b|\brate[ _-]?limit/iu;
+const SHORT_LIMIT_TEXT = /\bper[ -]?(?:second|minute)\b|\/ ?(?:s|secs?|seconds?|m|mins?|minutes?)\b|\b[rt]p[ms]\b|\brate[ _-]?limit/iu;
 
 /** Whether an agent's error says the account's allowance is used up. The reason can be in the message or in `data`. */
 export function isQuotaError(error: { code: number; message: string; data?: unknown }): boolean {

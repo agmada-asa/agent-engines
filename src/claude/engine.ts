@@ -1059,11 +1059,17 @@ class ClaudeThread implements Thread {
     if ((access === "read-only") !== this.processReadOnly) return false;
     const target = (accessChanged ? this.launchPermissionMode(access, mode) : permissionModeFor(access, mode)) ?? "default";
     const answer = await query.setPermissionMode(target).catch(() => ({ mode: undefined, refused: true }));
-    return !(answer && "refused" in answer) && (answer?.mode === undefined || answer.mode === target);
+    if (answer && "refused" in answer) return false;
+    if (answer?.mode === undefined || answer.mode === target) return true;
+    // Claude Code chose another mode (an account without `auto`, say). Put back the one it had, as the turn may not go ahead.
+    await query.setPermissionMode(this.launchPermissionMode(this.access, this.mode) ?? "default").catch(() => undefined);
+    return false;
   }
 
-  /** An explicit Claude permission mode wins, except that plan mode is the thread's mode. */
+  /** An explicit Claude permission mode wins, except that plan mode is the thread's mode. One in `extra` wins over both, as at launch. */
   private launchPermissionMode(access: Access | undefined, mode: ThreadMode | undefined): PermissionMode | undefined {
+    const extra = this.options.claude?.extra?.permissionMode as PermissionMode | undefined;
+    if (extra) return extra;
     return mode === "plan" ? "plan" : ((this.options.claude?.permissionMode as PermissionMode | undefined) ?? permissionModeFor(access, mode));
   }
 

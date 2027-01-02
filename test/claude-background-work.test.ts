@@ -112,6 +112,24 @@ test("a switch Claude Code refuses restarts it instead", async () => {
   await engine.close();
 });
 
+test("a switch Claude Code answers with another mode is undone when the turn can't go ahead", async () => {
+  const { thread, engine, queries, modes } = await threadWithWork({ access: "full" }, {
+    onPermissionMode: (mode) => ({ mode: mode === "auto" ? "default" : mode }),
+  });
+  const refused = await thread.run("Go", { access: "auto" }).result;
+  assert.match(refused.error!.message, /restart to change the access level/u);
+  assert.deepEqual(modes(), ["auto", "bypassPermissions"]);
+  assert.equal(queries.length, 1);
+  await engine.close();
+});
+
+test("a permission mode set in claude.extra outlasts a change of access", async () => {
+  const { thread, engine, modes } = await threadWithWork({ access: "ask", claude: { extra: { permissionMode: "dontAsk" } } });
+  assert.equal((await thread.run("Go", { access: "accept-edits" }).result).status, "completed");
+  assert.deepEqual(modes(), ["dontAsk"]);
+  await engine.close();
+});
+
 test("work running when the process dies is reported as ended, before the turn fails", async () => {
   const { thread, engine, queries, events } = await threadWithWork({}, {
     onUser: (_message, query) => {

@@ -150,9 +150,9 @@ test("claudeTurnUsage: counts each model's growth, and starts over when a total 
 
 const T = "thread-1";
 
-/** A Codex normaliser driven by the notifications a turn brings. */
-function codex() {
-  const n = new CodexNormalizer(T);
+/** A Codex normaliser driven by the notifications a turn brings, in the order the real app-server sends them. */
+function codex(options: { fresh?: boolean } = {}) {
+  const n = new CodexNormalizer(T, options);
   let total = 0;
   const counts = (amount: number) => ({ inputTokens: amount, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: amount });
   const report = (sum: number, last: number, threadId = T) => n.normalize("thread/tokenUsage/updated", { threadId, turnId: "t", tokenUsage: { total: counts(sum), last: counts(last), modelContextWindow: 400_000 } });
@@ -163,14 +163,14 @@ function codex() {
     /** Codex's report of where the thread stands, repeated. */
     repeat: (last = 0) => report(total, last),
     setTotal: (value: number) => (total = value),
-    /** One model call: an item, then the count. */
+    /** One model call. Its items may come before the count, or not at all when it only ran a tool from code. */
     call: (amount: number) => {
-      n.normalize("item/completed", { threadId: T, turnId: "t", item: { type: "agentMessage", id: "m", text: "ok" } });
       total += amount;
       return report(total, amount);
     },
+    item: (method: "item/started" | "item/completed", type: string) => n.normalize(method, { threadId: T, turnId: "t", item: { type, id: "i", text: "", summary: [] } }),
     report,
-    end: (status = "completed") => (n.normalize("turn/completed", { threadId: T, turn: { id: "t", status, items: [], error: null } }).at(-1) as any).usage as TokenUsage | undefined,
+    end: (status = "completed", error: unknown = null) => (n.normalize("turn/completed", { threadId: T, turn: { id: "t", status, items: [], error } }).at(-1) as any).usage as TokenUsage | undefined,
   };
 }
 
@@ -178,7 +178,7 @@ const sum = (usage: TokenUsage | undefined) => usage?.totalTokens;
 const usageEvents = (events: AgentEvent[]) => events.flatMap((event) => (event.type === "usage" ? [event.usage.totalTokens] : []));
 
 test("Codex: each turn's usage is its own, and a usage event is the turn's tokens so far", () => {
-  const c = codex();
+  const c = codex({ fresh: true });
   c.start();
   assert.deepEqual(usageEvents(c.call(100)), [100]);
   assert.deepEqual(usageEvents(c.call(150)), [250]);
@@ -215,10 +215,9 @@ test("Codex: a fork's first turn counts its model calls, without the history it 
   // No report says where the fork starts.
   c.setTotal(5000);
   c.start();
-  // The copied thread's last count, repeated before the model has answered.
-  assert.deepEqual(c.repeat(900), []);
-  c.call(40);
-  c.call(10);
+  // It could still be a repeat, so nothing is said of it until another report comes.
+  assert.deepEqual(usageEvents(c.call(40)), []);
+  assert.deepEqual(usageEvents(c.call(10)), [50]);
   assert.equal(sum(c.end()), 50);
 
   const other = codex();
@@ -226,6 +225,51 @@ test("Codex: a fork's first turn counts its model calls, without the history it 
   other.start();
   other.call(40);
   assert.equal(sum(other.end()), 40);
+});
+
+test("Codex: after a fork, a repeated count is told from a real one", () => {
+  const forked = () => {
+    const c = codex();
+    c.setTotal(5000);
+    c.start();
+    return c;
+  };
+  const limit = { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" };
+
+  // Stopped while the first model call was still going: the old count is repeated as the turn ends.
+  let c = forked();
+  c.item("item/completed", "reasoning");
+  c.repeat(900);
+  assert.equal(c.end("interrupted"), undefined);
+  // The same when the usage limit refuses the first call.
+  c = forked();
+  c.repeat(900);
+  assert.equal(c.end("failed", limit), undefined);
+
+  // One call finished, then the stop, or the limit, repeats its count.
+  for (const [status, error] of [["interrupted", null], ["failed", limit]] as const) {
+    c = forked();
+    c.call(40);
+    c.repeat(40);
+    assert.equal(sum(c.end(status, error)), 40, status);
+  }
+  // Another failure repeats nothing, so the only count is a real one.
+  c = forked();
+  c.call(40);
+  assert.equal(sum(c.end("failed", { message: "no", codexErrorInfo: "badRequest" })), 40);
+
+  // A compaction repeats the old count as it starts.
+  c = forked();
+  c.item("item/started", "contextCompaction");
+  c.repeat(900);
+  c.call(70);
+  c.repeat(9000);
+  c.item("item/completed", "contextCompaction");
+  assert.equal(sum(c.end()), 70);
+  // Each left the thread's total known, so the next turn is its own.
+  c.start();
+  c.call(5);
+  assert.equal(sum(c.end("interrupted")), 5);
 });
 
 test("Codex: after a rewind the thread's total falls, and the next turn is still its own", () => {
@@ -310,6 +354,9 @@ test("acpUsage: thinking and cache are counted once, whichever way the agent cou
   // Cache inside the input.
   assert.deepEqual(acpUsage({ inputTokens: 110, outputTokens: 10, cachedReadTokens: 100, totalTokens: 120 }),
     { inputTokens: 110, cachedInputTokens: 100, outputTokens: 10, reasoningOutputTokens: 0, totalTokens: 120 });
+  // Cache left out of the total: it can't be inside an input smaller than itself.
+  assert.deepEqual(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 100, totalTokens: 15 }),
+    { inputTokens: 110, cachedInputTokens: 100, outputTokens: 5, reasoningOutputTokens: 0, totalTokens: 115 });
   for (const value of [undefined, null, {}, { totalTokens: 5 }, "12"]) assert.equal(acpUsage(value), undefined);
 });
 
@@ -320,10 +367,11 @@ test("ACP: a used-up allowance is a usage limit; a failure to read one, or a lim
   // Some agents send a bare message and give the reason as data.
   assert.equal(await kindOf(-32603, "Internal error", { details: "Quota exceeded" }), "usage-limit");
   assert.equal(await kindOf(-32603, "Internal error", "usage limit reached"), "usage-limit");
-  for (const message of ["You have exceeded your current quota", "Quota exceeded for this model", "You've hit your usage limit", "insufficient_quota", "Your credits are exhausted", "You have run out of credits"]) {
+  for (const message of ["You have exceeded your current quota", "Quota exceeded for this model", "You've hit your usage limit", "insufficient_quota", "Your credits are exhausted", "You have run out of credits", "You have reached your current plan's monthly quota", "Hit your 5-hour usage limit"]) {
     assert.equal(await kindOf(-32603, message), "usage-limit", message);
   }
-  for (const message of ["failed to fetch quota: HTTP 503", "Rate limit reached for requests", "Quota exceeded: 20 requests per minute", "quota service unavailable", "Internal error"]) {
+  for (const message of ["failed to fetch quota: HTTP 503", "Rate limit reached for requests", "Quota exceeded: 20 requests per minute", "quota service unavailable", "Internal error",
+    "Hit an error fetching quota", "Retries exhausted fetching quota", "timeout exceeded reading usage limit", "Quota exceeded: 20 requests/min", "Quota exceeded (5 RPM)"]) {
     assert.notEqual(await kindOf(-32603, message), "usage-limit", message);
   }
   assert.equal(await kindOf(-32000, "Sign in first"), "auth");

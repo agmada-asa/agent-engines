@@ -576,6 +576,18 @@ test("a crash ends the running subagents, and the failed turn says what it had u
   await engine.close();
 });
 
+test("closing the engine ends the running subagents", async () => {
+  const { spawn, children } = fakeSpawner(handlers());
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/tmp", model: "gpt-6-luna" });
+  const events: AgentEvent[] = [];
+  thread.subscribe((event) => events.push(event));
+  children[0].notify("item/started", { threadId: THREAD, turnId: "t", item: { type: "subAgentActivity", id: "s", kind: "started", agentThreadId: "child", agentPath: "/root/child" } });
+  await until(() => events.some((event) => event.type === "subagent.started"));
+  await engine.close();
+  assert.deepEqual(events.filter((event) => event.type === "subagent.ended").map((event) => event.status), ["stopped"]);
+});
+
 test("resumeThread resumes by ID and a different model is refused", async () => {
   const { spawn } = fakeSpawner(handlers({ "thread/resume": (params: any) => ({ thread: { id: params.threadId }, model: "gpt-6-sol" }) }));
   const engine = new CodexEngine({ spawnProcess: spawn });

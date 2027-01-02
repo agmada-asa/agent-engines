@@ -156,8 +156,8 @@ test("subAgentActivity starts and ends a subagent", () => {
 });
 
 test("usage, rate limits and a usage-limit failure with its reset time", () => {
-  const n = normalizer();
-  n.normalize("item/completed", { threadId: T, turnId: "turn-1", item: { type: "reasoning", id: "r1", summary: [], content: [] } });
+  const n = new CodexNormalizer(T, { fresh: true });
+  n.normalize("turn/started", { threadId: T, turn: { id: "turn-1", items: [], status: "inProgress" } });
   const counted = { totalTokens: 120, inputTokens: 100, cachedInputTokens: 40, cacheWriteInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 5 };
   const usage = n.normalize("thread/tokenUsage/updated", { threadId: T, turnId: "turn-1", tokenUsage: { total: counted, last: counted, modelContextWindow: 400000 } });
   assert.deepEqual((usage[0] as any).usage, { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120, contextWindow: 400000 });
