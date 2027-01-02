@@ -357,6 +357,12 @@ test("acpUsage: thinking and cache are counted once, whichever way the agent cou
   // Cache left out of the total: it can't be inside an input smaller than itself.
   assert.deepEqual(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 100, totalTokens: 15 }),
     { inputTokens: 110, cachedInputTokens: 100, outputTokens: 5, reasoningOutputTokens: 0, totalTokens: 115 });
+  // Cache inside the input and thinking beside the output, with more thinking than cache.
+  assert.deepEqual(acpUsage({ inputTokens: 1000, outputTokens: 50, thoughtTokens: 500, cachedReadTokens: 100, totalTokens: 1550 }),
+    { inputTokens: 1000, cachedInputTokens: 100, outputTokens: 550, reasoningOutputTokens: 500, totalTokens: 1550 });
+  // No total to go by.
+  assert.deepEqual(acpUsage({ inputTokens: 10, outputTokens: 5, cachedReadTokens: 100 }),
+    { inputTokens: 110, cachedInputTokens: 100, outputTokens: 5, reasoningOutputTokens: 0, totalTokens: 115 });
   for (const value of [undefined, null, {}, { totalTokens: 5 }, "12"]) assert.equal(acpUsage(value), undefined);
 });
 
@@ -367,7 +373,8 @@ test("ACP: a used-up allowance is a usage limit; a failure to read one, or a lim
   // Some agents send a bare message and give the reason as data.
   assert.equal(await kindOf(-32603, "Internal error", { details: "Quota exceeded" }), "usage-limit");
   assert.equal(await kindOf(-32603, "Internal error", "usage limit reached"), "usage-limit");
-  for (const message of ["You have exceeded your current quota", "Quota exceeded for this model", "You've hit your usage limit", "insufficient_quota", "Your credits are exhausted", "You have run out of credits", "You have reached your current plan's monthly quota", "Hit your 5-hour usage limit"]) {
+  for (const message of ["You have exceeded your current quota", "Quota exceeded for this model", "You've hit your usage limit", "insufficient_quota", "Your credits are exhausted", "You have run out of credits", "You have reached your current plan's monthly quota", "Hit your 5-hour usage limit",
+    "You exceeded your current quota, please check your plan. See https://example.com/docs/rate-limits."]) {
     assert.equal(await kindOf(-32603, message), "usage-limit", message);
   }
   for (const message of ["failed to fetch quota: HTTP 503", "Rate limit reached for requests", "Quota exceeded: 20 requests per minute", "quota service unavailable", "Internal error",

@@ -23,7 +23,8 @@ const IDLE_MS = 60_000;
 
 /**
  * The worker's whole program. It's source text rather than a file, so it runs the
- * same from `src`, from `dist` and from an app that bundles this library.
+ * same from `src`, from `dist` and from an app that bundles this library. The SDK
+ * it loads has to be installed, not bundled.
  */
 const WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -37,6 +38,18 @@ parentPort.on("message", async ({ id, name, args }) => {
   }
 });
 `;
+
+/** Where the SDK is, for the worker to import. */
+function sdkLocation(): string {
+  try {
+    return import.meta.resolve("@anthropic-ai/claude-agent-sdk");
+  } catch (error) {
+    throw new AgentEngineError(
+      "Claude sessions in another config folder are read in a worker, which needs @anthropic-ai/claude-agent-sdk installed beside the app. If you bundle the app, leave that package out of the bundle.",
+      { cause: error },
+    );
+  }
+}
 
 interface Pending {
   resolve(value: unknown): void;
@@ -88,7 +101,7 @@ export class ClaudeSessionWorker {
     if (this.worker) return this.worker;
     // The app's own Node flags are for its main thread, and some are refused in a worker.
     const { NODE_OPTIONS: _flags, ...env } = this.env;
-    const worker = new Worker(WORKER, { eval: true, env, execArgv: [], workerData: { sdk: import.meta.resolve("@anthropic-ai/claude-agent-sdk") } });
+    const worker = new Worker(WORKER, { eval: true, env, execArgv: [], workerData: { sdk: sdkLocation() } });
     worker.on("message", ({ id, value, error }: { id: number; value?: unknown; error?: string }) => {
       const pending = this.pending.get(id);
       this.pending.delete(id);

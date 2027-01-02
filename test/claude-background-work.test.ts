@@ -123,6 +123,49 @@ test("a switch Claude Code answers with another mode is undone when the turn can
   await engine.close();
 });
 
+/** What the SDK does with a request still waiting when its process goes. */
+const unanswered = () => new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("Query closed before response received")), 10));
+
+test("a process that dies while it switches fails the turn, and its prompt never runs", async () => {
+  const prompts: string[] = [];
+  const { sdk, queries } = fakeClaudeSdk({
+    onUser: (message, query) => {
+      prompts.push(message.message.content);
+      replyMessages("ok").forEach((reply) => query.emit(reply));
+    },
+    onPermissionMode: (_mode, query) => {
+      query.fail(new Error("killed"));
+      return unanswered();
+    },
+  });
+  const engine = new ClaudeEngine({ sdk });
+  const thread = await engine.startThread({ cwd: "/tmp", access: "ask" });
+  await thread.run("one").result;
+  const failed = await thread.run("two", { access: "accept-edits" }).result;
+  assert.equal(failed.error?.kind, "connection");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(prompts, ["one"]);
+  assert.equal(queries.length, 1);
+  // The thread carries on with the next turn, on a new process.
+  assert.equal((await thread.run("three").result).status, "completed");
+  assert.deepEqual(prompts, ["one", "three"]);
+  await engine.close();
+});
+
+test("closing a thread while it switches starts no new process", async () => {
+  const { sdk, queries } = fakeClaudeSdk({ onPermissionMode: unanswered });
+  const engine = new ClaudeEngine({ sdk });
+  const thread = await engine.startThread({ cwd: "/tmp", access: "ask" });
+  const turn = thread.run("Go", { access: "accept-edits" });
+  await until(() => queries[0]!.calls.some((call) => call.method === "setPermissionMode"));
+  await thread.close();
+  assert.equal((await turn.result).status, "interrupted");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(queries.length, 1);
+  assert.equal(queries[0]!.closed, true);
+  await engine.close();
+});
+
 test("a permission mode set in claude.extra outlasts a change of access", async () => {
   const { thread, engine, modes } = await threadWithWork({ access: "ask", claude: { extra: { permissionMode: "dontAsk" } } });
   assert.equal((await thread.run("Go", { access: "accept-edits" }).result).status, "completed");

@@ -721,7 +721,6 @@ export class CodexEngine implements Engine {
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const thread of this.threads) thread.processEnding();
     await closeThreads(this.threads);
     // Also stops one that is still starting, which could otherwise take a whole request timeout to give up.
     this.stopping?.abort();
@@ -758,6 +757,11 @@ export class CodexEngine implements Engine {
   /** @internal Tells every handle on a thread that it dropped turns. */
   rewound(threadId: string): void {
     for (const thread of this.threads) if (thread.id === threadId) thread.rewound();
+  }
+
+  /** @internal Whether the engine is closing, and its app-server with it. */
+  get closing(): boolean {
+    return this.closed;
   }
 
   /** @internal Forgets a closed thread. */
@@ -1497,8 +1501,11 @@ class CodexThread implements Thread {
     if (this.closed) return;
     this.closed = true;
     this.cancelRequests();
+    const { events, usage } = this.normalizer.connectionLost();
+    // The app-server outlives one thread, and its subagents may too. They stop when the engine closes.
+    if (this.engine.closing) for (const event of events) this.dispatch(event);
     if (this.current && !this.current.done) {
-      this.current.finish({ threadId: this.id, turnId: this.current.turnId ?? "", status: "interrupted", text: "" });
+      this.current.finish({ threadId: this.id, turnId: this.current.turnId ?? "", status: "interrupted", text: "", ...(usage ? { usage } : {}) });
     }
     this.engine.forget(this);
     if (this.loadedOn && !this.loadedOn.isClosed) await this.loadedOn.request("thread/unsubscribe", { threadId: this.id }).catch(() => undefined);
@@ -1527,11 +1534,6 @@ class CodexThread implements Thread {
   /** @internal Another handle, or this one, dropped turns from the thread. */
   rewound(): void {
     this.normalizer.rewound();
-  }
-
-  /** @internal The engine is about to stop the app-server: reports the subagents that stop with it. */
-  processEnding(): void {
-    for (const event of this.normalizer.connectionLost().events) this.dispatch(event);
   }
 
   /** @internal The connection dropped: fail the running turn and reload on next use. */

@@ -186,7 +186,7 @@ export interface FakeClaudeScript {
   /** What the usage call returns. A resumed process's `session.model_usage` is what the session had used before it. */
   usage?: Message | ((query: FakeQuery) => Message | Promise<Message>);
   /** Answers `setPermissionMode`; the default is the mode asked for. */
-  onPermissionMode?: (mode: string, query: FakeQuery) => { mode: string } | undefined;
+  onPermissionMode?: (mode: string, query: FakeQuery) => { mode: string } | Promise<{ mode: string }>;
   /** Saved sessions, newest first, for `listSessions`, which pages through them as the SDK does. */
   sessions?: Message[];
   /** Runs for each user message the engine sends. */

@@ -129,9 +129,12 @@ export function acpUsage(value: unknown): TokenUsage | undefined {
   const cached = count("cachedReadTokens");
   const total = count("totalTokens");
   const cache = cached + count("cachedWriteTokens");
-  const inputTokens = input >= cache && total && input + cache + output > total ? input : input + cache;
-  // What the total has beyond the input is output, thinking included. Without a total that adds up, the count stands.
-  const outputTokens = total - inputTokens === output + thought ? output + thought : output;
+  // An input smaller than its cache can't include it.
+  const inputs = input >= cache ? [input + cache, input] : [input + cache];
+  const readings = inputs.flatMap((inputTokens) => [output + thought, output].map((outputTokens) => ({ inputTokens, outputTokens })));
+  // Without a total that adds up, the cache counts as beside the input unless that goes over it.
+  const { inputTokens, outputTokens } = readings.find((reading) => reading.inputTokens + reading.outputTokens === total)
+    ?? { inputTokens: total && input + cache + output > total ? inputs.at(-1)! : input + cache, outputTokens: output };
   return { inputTokens, cachedInputTokens: cached, outputTokens, reasoningOutputTokens: thought, totalTokens: inputTokens + outputTokens };
 }
 
@@ -156,7 +159,8 @@ const SHORT_LIMIT_TEXT = /\bper[ -]?(?:second|minute)\b|\/ ?(?:s|secs?|seconds?|
 export function isQuotaError(error: { code: number; message: string; data?: unknown }): boolean {
   if (error.code === QUOTA_EXCEEDED) return true;
   const data = typeof error.data === "string" ? { message: error.data } : record(error.data) ?? {};
-  const text = [error.message, data.message, data.details].filter((part) => typeof part === "string").join("\n");
+  // A link to a page about rate limits says nothing about which limit this was.
+  const text = [error.message, data.message, data.details].filter((part) => typeof part === "string").join("\n").replace(/https?:\/\/\S+/giu, "");
   return QUOTA_TEXT.test(text) && !SHORT_LIMIT_TEXT.test(text);
 }
 

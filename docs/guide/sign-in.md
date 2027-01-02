@@ -41,7 +41,7 @@ Give each engine its own home to run two accounts side by side, each with its ow
 - Codex: `CodexEngineOptions.home` (`CODEX_HOME`)
 - Claude: `ClaudeEngineOptions.configDir` (`CLAUDE_CONFIG_DIR`)
 
-Threads, history, settings and every call that lists, reads, renames, archives, forks or deletes a thread use that home, and two engines can work at the same time. Claude's session functions only read the folder in their own process's environment, so for any other folder the engine runs them in a worker thread. The worker starts on the first such call, which takes about 0.1 seconds longer, and stops after a minute without one.
+Threads, history, settings and every call that lists, reads, renames, archives, forks or deletes a thread use that home, and two engines can work at the same time. Claude's session functions only read the folder in their own process's environment, so for any other folder the engine runs them in a worker thread. The worker starts on the first such call, which takes about 0.1 seconds longer, and stops after a minute without one. If you bundle your app, keep `@anthropic-ai/claude-agent-sdk` external, since the worker has to find it installed.
 
 ## Reading plan limits
 

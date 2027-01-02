@@ -964,6 +964,7 @@ class ClaudeThread implements Thread {
    * are in the catalogue.
    */
   async open(): Promise<void> {
+    if (this.closed) throw new AgentEngineError("This thread is closed.");
     const input = new InputQueue();
     const abortController = new AbortController();
     const options = this.sdkOptions(abortController);
@@ -1011,6 +1012,8 @@ class ClaudeThread implements Thread {
         this.seedPending = false;
         const content = await claudeContent(prefixInput(input, preamble));
         await this.readTotals();
+        // The process can die, or the thread close, while this waits. That ended the turn, so its prompt mustn't run.
+        if (turn.done) return;
         this.send(userMessage(content, { uuid: turn.turnId! }));
       } catch (error) {
         this.failTurn(turn, error);
@@ -1023,7 +1026,7 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; compact after it ends.");
     const turn = this.newTurn();
     this.localPrompt = true;
-    void this.ready().then(() => this.readTotals()).then(() => this.send(userMessage("/compact", { uuid: turn.turnId! }))).catch((error: unknown) => this.failTurn(turn, error));
+    void this.ready().then(() => this.readTotals()).then(() => turn.done || this.send(userMessage("/compact", { uuid: turn.turnId! }))).catch((error: unknown) => this.failTurn(turn, error));
     return turn;
   }
 
@@ -1036,7 +1039,10 @@ class ClaudeThread implements Thread {
     const schemaChanged = schema !== this.processSchema;
     const accessChanged = access !== this.access;
     if (!schemaChanged && !accessChanged && mode === this.mode) return;
-    const live = this.query === undefined || (!schemaChanged && await this.switchPermissions(this.query, access, mode, accessChanged));
+    const query = this.query;
+    const live = query === undefined || (!schemaChanged && await this.switchPermissions(query, access, mode, accessChanged));
+    // A process that died, or was closed, while it was asked hasn't refused: its turn has ended.
+    if (this.query !== query) throw new RuntimeConnectionError("The Claude Code process has ended.");
     if (!live) {
       const work = this.normalizer.backgroundWork();
       if (work.length) {

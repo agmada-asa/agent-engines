@@ -576,6 +576,25 @@ test("a crash ends the running subagents, and the failed turn says what it had u
   await engine.close();
 });
 
+test("a turn cut short by closing the engine or its thread keeps the tokens counted so far", async () => {
+  for (const what of ["engine", "thread"] as const) {
+    const { spawn, children } = fakeSpawner(handlers({ "thread/unsubscribe": () => ({}) }));
+    const engine = new CodexEngine({ spawnProcess: spawn });
+    const thread = await engine.startThread({ cwd: "/tmp", model: "gpt-6-luna" });
+    const turn = thread.run("Hi");
+    const turnId = await turn.id;
+    await until(() => thread.activeTurn !== undefined);
+    const counts = { inputTokens: 90, cachedInputTokens: 0, outputTokens: 10, reasoningOutputTokens: 0, totalTokens: 100 };
+    children[0].notify("turn/started", { threadId: THREAD, turn: { id: turnId, items: [], status: "inProgress" } });
+    children[0].notify("thread/tokenUsage/updated", { threadId: THREAD, turnId, tokenUsage: { total: counts, last: counts, modelContextWindow: 400_000 } });
+    await (what === "engine" ? engine : thread).close();
+    const result = await turn.result;
+    assert.equal(result.status, "interrupted");
+    assert.equal(result.usage?.totalTokens, 100, what);
+    await engine.close();
+  }
+});
+
 test("closing the engine ends the running subagents", async () => {
   const { spawn, children } = fakeSpawner(handlers());
   const engine = new CodexEngine({ spawnProcess: spawn });

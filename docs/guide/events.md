@@ -50,7 +50,7 @@ Each `diff` is unified hunks with no `---`/`+++` header, the same from both runt
 `usage` on a turn's result, and on its `turn.completed` or `turn.failed` event, is what that turn used on every runtime, not the thread's running total. Add turns up for a thread's total. `inputTokens` includes cached input, and `outputTokens` includes reasoning.
 
 - It counts the turn's subagents. Tokens a subagent uses after its turn ended count towards the next one. On Claude it also counts small calls Claude Code makes for itself, such as naming the session.
-- It's missing, rather than zero, when the runtime didn't say. That's so for a turn whose Claude Code process died, a Codex turn stopped before its first model call finished, and an ACP agent that doesn't report usage.
+- It's missing, rather than zero, when the runtime didn't say. That's so for a Claude turn cut short because its process died or its thread was closed, a Codex turn stopped before its first model call finished, and an ACP agent that doesn't report usage. It's also so, rarely, for the first turn of a Claude process that carries on a session, if Claude Code doesn't say within three seconds what the session had used before.
 - Codex also sends `usage` events while a turn runs. Each has the turn's tokens so far and replaces the last. The first turn after a fork or a rewind sends none for its first model call, because Codex could be repeating an old count there; the turn's own `usage` is complete. Claude and ACP agents send none.
 
 For how full the context window is, use `thread.contextUsage()`.
