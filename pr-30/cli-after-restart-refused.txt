@@ -1,0 +1,5 @@
+restart  access failed Claude Code has to restart to change the access level, which would stop its background work (Sleep for 1177 seconds in background). Wait for that to end or stop it with stopTask(), then send this again. | alive true
+restart  outputSchema failed Claude Code has to restart to change the output schema, which would stop its background work (Sleep for 1177 seconds in background). Wait for that to end or stop it with stopTask(), then send this again. | alive true
+restart  plain turn still works completed
+restart  after stopTask 0 then full: completed
+restart  task.started | turn.completed:completed | turn.failed | turn.failed | turn.completed:completed | task.ended:stopped (no turn) "Sleep for 1177 seconds in background" | turn.completed:completed

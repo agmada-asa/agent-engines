@@ -1,0 +1,2 @@
+antigravity 1 completed  {"inputTokens":16527,"cachedInputTokens":0,"outputTokens":22,"reasoningOutputTokens":20,"totalTokens":16549}
+antigravity 2 completed  {"inputTokens":16620,"cachedInputTokens":14340,"outputTokens":21,"reasoningOutputTokens":19,"totalTokens":16641}

@@ -1,0 +1,2 @@
+opencode 1 completed  {"inputTokens":8770,"cachedInputTokens":8192,"outputTokens":28,"reasoningOutputTokens":16,"totalTokens":8798}
+opencode 2 completed  {"inputTokens":8792,"cachedInputTokens":8704,"outputTokens":25,"reasoningOutputTokens":13,"totalTokens":8817}

@@ -1,0 +1,12 @@
+SDK: [ true ] | ours: [
+  {
+    id: '<id>',
+    provider: 'claude',
+    cwd: '<folder>',
+    title: 'Reply with ok',
+    preview: 'Reply with ok',
+    createdAt: 2027-01-02T11:59:47.349Z,
+    updatedAt: 2027-01-02T11:59:48.003Z,
+    gitBranch: 'HEAD'
+  }
+] | ours archived: 0

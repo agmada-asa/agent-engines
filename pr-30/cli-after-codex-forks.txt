@@ -1,0 +1,27 @@
+new thread, tool first       completed    ours 320 | really spent 320 | usage events 110,320 
+2                            completed    ours 310 | really spent 310 | usage events 310 
+3                            completed    ours 410 | really spent 410 | usage events 410 
+-- fork, tool first
+fork, two tools first        completed    ours 1830 | really spent 1830 | usage events 1120,1830 
+-- fork, reasoning then stop
+fork, stopped mid-call       interrupted  ours undefined | really spent 0 | usage events  
+then                         completed    ours 910 | really spent 910 | usage events 910 
+-- fork, tool then stop
+fork, one call then stop     interrupted  ours 1010 | really spent 1010 | usage events  
+then                         completed    ours 1210 | really spent 1210 | usage events 1210 
+-- fork, compact first
+compact                      completed    ours 1310 | really spent 1310 | usage events 1310 
+then                         completed    ours 1410 | really spent 1410 | usage events 1410 
+-- rewind, reasoning then stop
+rewound, stopped mid-call    interrupted  ours undefined | really spent 0 | usage events  
+then                         completed    ours 1610 | really spent 1610 | usage events 1610 
+1                            completed    ours 110 | really spent 110 | usage events 110 
+2                            completed    ours 210 | really spent 210 | usage events 210 
+fork, first call refused 429 failed       ours undefined | really spent 0 | usage events  You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:20 PM.
+then                         completed    ours 410 | really spent 410 | usage events 410 
+fork, second call refused 429 failed       ours 510 | really spent 510 | usage events  You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 1:20 PM.
+then                         completed    ours 710 | really spent 710 | usage events 710 
+fork, first call refused 400 failed       ours undefined | really spent 0 | usage events  {"error":{"type":"invalid_request_error","message":"no","plan_type":"plus","resets_at":1798896055}}
+then                         completed    ours 910 | really spent 910 | usage events  
+fork, second call refused 400 failed       ours 1010 | really spent 1010 | usage events  {"error":{"type":"invalid_request_error","message":"no","plan_type":"plus","resets_at":1798896055}}
+then                         completed    ours 1210 | really spent 1210 | usage events 1210 

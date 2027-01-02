@@ -1,0 +1,17 @@
+new thread, tool first       completed    ours 320 | really spent 320 | usage events 110,320 
+2                            completed    ours 630 | really spent 310 | usage events 630 
+3                            completed    ours 1040 | really spent 410 | usage events 1040 
+-- fork, tool first
+fork, two tools first        completed    ours 2870 | really spent 1830 | usage events 1550,2160,2870 
+-- fork, reasoning then stop
+fork, stopped mid-call       interrupted  ours 1040 | really spent 0 | usage events 1040 
+then                         completed    ours 1950 | really spent 910 | usage events 1950 
+-- fork, tool then stop
+fork, one call then stop     interrupted  ours 2050 | really spent 1010 | usage events 2050,2050 
+then                         completed    ours 3260 | really spent 1210 | usage events 3260 
+-- fork, compact first
+compact                      completed    ours 2350 | really spent 1310 | usage events 1040,2350,2350 
+then                         completed    ours 3760 | really spent 1410 | usage events 3760 
+-- rewind, reasoning then stop
+rewound, stopped mid-call    interrupted  ours 320 | really spent 0 | usage events 320 
+then                         completed    ours 1930 | really spent 1610 | usage events 1930 

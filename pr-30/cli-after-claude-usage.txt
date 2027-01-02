@@ -1,0 +1,10 @@
+turn 1                     completed    ours 5150 | raw total 5150 | main loop 3927
+turn 2                     completed    ours 3965 | raw total 9115 | main loop 3965
+turn 3                     completed    ours 4003 | raw total 13118 | main loop 4003
+interrupted                interrupted  ours 4065 | raw total 17183 | main loop 0
+after interrupt            completed    ours 4115 | raw total 21298 | main loop 4115
+resumed                    completed    ours 4153 | raw total 25451 | main loop 4153
+fork through turn 2        completed    ours 4003 | raw total 4003 | main loop 4003
+fork, whole                completed    ours 4191 | raw total 4191 | main loop 4191
+rewound to turn 2          completed    ours 4003 | raw total 29454 | main loop 4003
+access change              completed    ours 4041 | raw total 33495 | main loop 4041

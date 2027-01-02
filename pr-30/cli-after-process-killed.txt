@@ -1,0 +1,3 @@
+death    tasks 0 | sleep alive true
+death    next turn completed
+death    task.started | turn.completed:completed | task.ended:stopped (no turn) "Its Claude Code process ended." | turn.completed:completed

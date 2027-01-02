@@ -1,0 +1,9 @@
+turn 1 completed started | tasks 1 | alive 1
+turn 2 completed ok | tasks [ 'running' ] | alive 1
+8 s later | command alive 1
+turn.started
+task.started b1lo286n0
+turn.completed  completed
+--- access change
+turn.started
+turn.completed  completed

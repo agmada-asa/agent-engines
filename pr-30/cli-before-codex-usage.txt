@@ -1,0 +1,14 @@
+turn 1                       completed    ours 110 | really spent 110 | usage events 110 
+turn 2, three calls          completed    ours 1040 | really spent 930 | usage events 320,630,1040 
+turn 3                       completed    ours 1550 | really spent 510 | usage events 1550 
+interrupted                  interrupted  ours 1550 | really spent 0 | usage events 1550 
+after interrupt              completed    ours 2260 | really spent 710 | usage events 2260 
+resumed                      completed    ours 3070 | really spent 810 | usage events 3070 
+resumed, next                completed    ours 3980 | really spent 910 | usage events 3980 
+fork through turn 2          completed    ours 2050 | really spent 1010 | usage events 2050 
+fork, whole                  completed    ours 5090 | really spent 1110 | usage events 5090 
+rewound to turn 1            completed    ours 1320 | really spent 1210 | usage events 1320 
+then                         completed    ours 2630 | really spent 1310 | usage events 2630 
+compact                      completed    ours 4040 | really spent 1410 | usage events 2630,4040,4040 
+after compact                completed    ours 5550 | really spent 1510 | usage events 5550 
+after the app-server died    completed    ours 7160 | really spent 1610 | usage events 7160 
