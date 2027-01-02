@@ -66,6 +66,7 @@ import type {
   ThreadOptions,
   ThreadSetting,
   ThreadSummary,
+  TokenUsage,
   TranscriptEntry,
   Turn,
   TurnInput,
@@ -753,6 +754,11 @@ export class CodexEngine implements Engine {
     return [...this.threads].some((thread) => thread.id === threadId && thread.activeTurn !== undefined);
   }
 
+  /** @internal Tells every handle on a thread that it dropped turns. */
+  rewound(threadId: string): void {
+    for (const thread of this.threads) if (thread.id === threadId) thread.rewound();
+  }
+
   /** @internal Forgets a closed thread. */
   forget(thread: CodexThread): void {
     this.threads.delete(thread);
@@ -1332,6 +1338,7 @@ class CodexThread implements Thread {
       // A turn started while this waited or read would be dropped with the rest.
       this.refuseWhileRunning();
       await client.request("thread/revert", { threadId: this.id, beforeTurnId });
+      this.engine.rewound(this.id);
     } catch (error) {
       if (files) throw new ConversationRevertError(files, error);
       throw error;
@@ -1516,12 +1523,19 @@ class CodexThread implements Thread {
     }
   }
 
+  /** @internal Another handle, or this one, dropped turns from the thread. */
+  rewound(): void {
+    this.normalizer.rewound();
+  }
+
   /** @internal The connection dropped: fail the running turn and reload on next use. */
   lost(error: Error): void {
     this.loadedOn = undefined;
     this.tierSelection = tierSelection(this.requestedServiceTier);
     this.cancelRequests();
-    if (this.current && !this.current.done) this.failTurn(this.current, error);
+    const { events, usage } = this.normalizer.connectionLost();
+    for (const event of events) this.dispatch(event);
+    if (this.current && !this.current.done) this.failTurn(this.current, error, usage);
   }
 
   private newTurn(): TurnHandle {
@@ -1649,9 +1663,9 @@ class CodexThread implements Thread {
     this.dispatch({ threadId: this.id, turnId, type: "service-tier.updated", scope: "turn", serviceTier: { ...turn.serviceTier } });
   }
 
-  private failTurn(turn: TurnHandle, error: unknown): void {
+  private failTurn(turn: TurnHandle, error: unknown, usage?: TokenUsage): void {
     if (turn.done) return;
-    const event: AgentEvent = { threadId: this.id, turnId: turn.turnId ?? "", type: "turn.failed", error: turnError(error) };
+    const event: AgentEvent = { threadId: this.id, turnId: turn.turnId ?? "", type: "turn.failed", error: turnError(error), ...(usage ? { usage } : {}) };
     turn.push(event);
     emitTo(this.listeners, event);
     turn.finish(turnResult(event));

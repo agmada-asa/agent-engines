@@ -204,7 +204,7 @@ export interface ListThreadsOptions {
   cwd?: string;
   /** Most threads to return. Defaults to 50. */
   limit?: number;
-  /** Archived threads instead of the active ones (Codex). */
+  /** Archived threads instead of the active ones. */
   archived?: boolean;
   /** Only threads whose title or first message contains this text. */
   search?: string;
@@ -715,7 +715,8 @@ export interface CodexThreadOptions {
    * Overrides the thread's access level, which sends `user` for `ask` and
    * `accept-edits` and `auto_review` for `auto`, until a turn changes the level.
    * With no access level, set `user` if approvals must reach the host: otherwise
-   * the operator's config decides, and Codex 0.180+ defaults to its own reviewer
+   * a resumed or forked thread keeps the reviewer saved with it, and a new one
+   * gets the operator's config, where Codex 0.180+ defaults to its own reviewer
    * for a workspace sandbox. A reviewer the operator set for apps (connectors),
    * or one their organisation enforces, still wins over this.
    */
@@ -785,14 +786,20 @@ export interface TurnOptions {
   fastMode?: boolean;
   /** Codex tier ID, or `null` for the runtime default. Overrides `fastMode` and sticks for later turns. */
   serviceTier?: string | null;
-  /** A new access level from this turn on. */
+  /**
+   * A new access level from this turn on. Claude Code switches most while it
+   * runs. Going to `full` on a thread that didn't start able to, and going to or
+   * from `read-only`, restarts the thread's process (history is kept). That would
+   * stop its background work, so the turn fails while any is running.
+   */
   access?: Access;
   /** A new mode from this turn on: `plan` to propose first, `default` to do the work. */
   mode?: ThreadMode;
   /**
    * JSON Schema this turn's reply must match. The parsed reply is
    * `TurnResult.output`. On Claude a schema is set per process, so changing it
-   * restarts the thread's process before the turn (history is kept).
+   * restarts the thread's process before the turn (history is kept), and the
+   * turn fails if that would stop background work.
    */
   outputSchema?: Record<string, unknown> | null;
 }
@@ -1026,6 +1033,10 @@ export interface TurnResult {
   text: string;
   /** With an `outputSchema`: the reply, parsed. Undefined when it was not valid JSON. */
   output?: unknown;
+  /**
+   * The tokens this turn used, its subagents' included, and not the thread's
+   * total: add turns up for that. Undefined when the runtime didn't say.
+   */
   usage?: TokenUsage;
   /** Tier requested for this turn. `accepted` is absent unless the runtime confirms it for the turn. */
   serviceTier?: ServiceTierSelection;
@@ -1046,7 +1057,7 @@ export interface TurnError {
   resetsAt?: Date;
 }
 
-/** Token counts. Input includes cached input. */
+/** Token counts for one turn. Input includes cached input, and output includes reasoning. */
 export interface TokenUsage {
   inputTokens: number;
   cachedInputTokens: number;
@@ -1205,6 +1216,7 @@ export type AgentEvent = EventBase &
     | { type: "subagent.ended"; subagentId: string; status: "completed" | "failed" | "stopped"; summary?: string }
     | { type: "request"; request: AgentRequest }
     | { type: "request.resolved"; requestId: string }
+    /** The turn's tokens so far, replacing the last report (Codex). `turn.completed` and `turn.failed` have the final count. */
     | { type: "usage"; usage: TokenUsage }
     | { type: "rate-limit"; limit: RateLimit }
     | { type: "compacted"; beforeTokens?: number; afterTokens?: number }

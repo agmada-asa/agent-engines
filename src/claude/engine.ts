@@ -9,13 +9,13 @@
  *
  * If the process exits, the running turn fails with a `connection` error and the
  * next call starts a new process on the same session. Settings Claude Code only
- * takes at launch (an output schema, the access level) restart the process the
- * same way, keeping the session.
+ * takes at launch (an output schema, some access levels) restart the process the
+ * same way, keeping the session, unless that would stop background work.
  */
 
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { readFile, readdir, rm, rmdir } from "node:fs/promises";
 import * as sdkModule from "@anthropic-ai/claude-agent-sdk";
 import type {
@@ -88,6 +88,7 @@ import type {
   ThreadOptions,
   ThreadSetting,
   ThreadSummary,
+  TokenUsage,
   TranscriptEntry,
   Turn,
   TurnInput,
@@ -96,7 +97,8 @@ import type {
   UsageReport,
   UsageWindow,
 } from "../types.ts";
-import { ClaudeNormalizer, claudeHistory, claudeTranscript, claudeUsage, classifyClaudeError, isPrompt } from "./normalize.ts";
+import { ClaudeNormalizer, type ClaudeTotals, claudeHistory, claudeTranscript, claudeTurnUsage, classifyClaudeError, isPrompt } from "./normalize.ts";
+import { ClaudeSessionWorker } from "./sessions.ts";
 
 export { CLAUDE_CODE_MIN_VERSION };
 
@@ -118,6 +120,9 @@ const SETTLE_LIMIT_MS = 5_000;
 /** Longest an interrupt waits for steers sent before it to reach Claude. */
 const FLUSH_LIMIT_MS = 2_000;
 
+/** Longest a resumed thread's first prompt waits to learn what the session had used before it. */
+const TOTALS_LIMIT_MS = 3_000;
+
 /** Built-in tools that change files or run commands; off in `read-only` access. */
 const WRITE_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"];
 
@@ -134,7 +139,7 @@ export const CLAUDE_CAPABILITIES: Capabilities = {
   rewindFiles: true,
   history: true,
   rename: true,
-  archive: false,
+  archive: true,
   access: ["full", "auto", "accept-edits", "ask", "read-only"],
   modes: ["default", "plan"],
   structuredOutput: true,
@@ -166,15 +171,15 @@ export const CLAUDE_CAPABILITIES: Capabilities = {
   liveOutput: { commandOutput: false, diff: false, planProposal: true },
 };
 
-/** The SDK functions the engine uses; tests inject a fake. */
-export type ClaudeSdk = Readonly<Pick<
-  typeof sdkModule,
-  "query" | "deleteSession" | "getSubagentMessages" | "getSessionInfo" | "getSessionMessages" | "forkSession" | "listSessions" | "renameSession" | "resolveSettings"
->>;
+/** The SDK functions the engine uses; tests inject a fake. One without the archive functions can't archive. */
+export type ClaudeSdk = Readonly<
+  & Pick<typeof sdkModule, "query" | "deleteSession" | "getSubagentMessages" | "getSessionInfo" | "getSessionMessages" | "forkSession" | "listSessions" | "renameSession" | "resolveSettings">
+  & Partial<Pick<typeof sdkModule, "archiveSession" | "unarchiveSession">>
+>;
 
 /** Engine-wide settings for Claude. */
 export interface ClaudeEngineOptions {
-  /** SDK functions; defaults to the real Claude Agent SDK. */
+  /** SDK functions; defaults to the real Claude Agent SDK. Given ones are called as they are, so they must find `configDir` themselves. */
   sdk?: ClaudeSdk;
   /** Claude Code executable; defaults to the binary the SDK bundles. */
   executable?: string;
@@ -349,6 +354,7 @@ function accountAvailability(init: SDKControlInitializeResponse, requireSubscrip
 
 /** The SDK's `/usage` data, as far as this library reads it. */
 interface ClaudeUsageData {
+  session?: { model_usage?: ClaudeTotals };
   subscription_type?: string | null;
   rate_limits_available?: boolean;
   rate_limits?: Record<string, unknown> | null;
@@ -366,6 +372,13 @@ function claudeWindow(value: unknown, kind: UsageWindow["kind"], name: string, m
     usedPercent: window.utilization,
     ...(resetsAt && !Number.isNaN(resetsAt.getTime()) ? { resetsAt } : {}),
   };
+}
+
+/** What `/usage` shows, from a running Claude Code; undefined when its SDK has no call for it. */
+async function readUsageData(query: Query): Promise<ClaudeUsageData | undefined> {
+  const read = (query as unknown as { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?: (options: { skipBehaviors: boolean }) => Promise<ClaudeUsageData> })
+    .usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+  return typeof read === "function" ? read.call(query, { skipBehaviors: true }) : undefined;
 }
 
 /** The SDK's usage data in the neutral shape. */
@@ -404,7 +417,7 @@ export function claudeCommands(init: Pick<SDKControlInitializeResponse, "command
 }
 
 /** A session listing in the neutral shape. Claude's times are Unix milliseconds. */
-function claudeSummary(info: { sessionId: string; summary?: string; lastModified?: number; customTitle?: string; firstPrompt?: string; gitBranch?: string; cwd?: string; createdAt?: number }): ThreadSummary {
+function claudeSummary(info: { sessionId: string; summary?: string; lastModified?: number; customTitle?: string; firstPrompt?: string; gitBranch?: string; cwd?: string; createdAt?: number; archived?: boolean }): ThreadSummary {
   const title = info.customTitle ?? info.summary;
   return {
     id: info.sessionId,
@@ -415,6 +428,7 @@ function claudeSummary(info: { sessionId: string; summary?: string; lastModified
     ...(info.createdAt ? { createdAt: new Date(info.createdAt) } : {}),
     ...(info.lastModified ? { updatedAt: new Date(info.lastModified) } : {}),
     ...(info.gitBranch ? { gitBranch: info.gitBranch } : {}),
+    ...(info.archived !== undefined ? { archived: info.archived } : {}),
   };
 }
 
@@ -440,6 +454,12 @@ function optionsKey(options: ThreadOptions): string {
   });
 }
 
+/** The config folder Claude Code uses in an environment. */
+function configHomeIn(env: Readonly<Record<string, string | undefined>>): string {
+  const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
+  return env.CLAUDE_CONFIG_DIR?.trim() || join(home || homedir(), ".claude");
+}
+
 /** Claude through the Claude Agent SDK. */
 export class ClaudeEngine implements Engine {
   readonly provider = "claude" as const;
@@ -447,6 +467,8 @@ export class ClaudeEngine implements Engine {
   private readonly threads = new Set<ClaudeThread>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly spares: Array<{ key: string; thread: Promise<ClaudeThread>; timer: ReturnType<typeof setTimeout> }> = [];
+  /** Reads sessions in a config folder that isn't this process's. */
+  private elsewhere?: { home: string; worker: ClaudeSessionWorker };
 
   constructor(readonly options: ClaudeEngineOptions = {}) {
     this.sdk = options.sdk ?? sdkModule;
@@ -487,13 +509,8 @@ export class ClaudeEngine implements Engine {
   }
 
   async usage(): Promise<UsageReport> {
-    return this.withProbe(async (query) => {
-      const read = (query as unknown as { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?: (options: { skipBehaviors: boolean }) => Promise<ClaudeUsageData> })
-        .usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-      // An SDK without the call reports no limits rather than failing.
-      if (typeof read !== "function") return claudeUsageReport(undefined);
-      return claudeUsageReport(await read.call(query, { skipBehaviors: true }));
-    });
+    // An SDK without the call reports no limits rather than failing.
+    return this.withProbe(async (query) => claudeUsageReport(await readUsageData(query)));
   }
 
   async commands(options: { cwd?: string } = {}): Promise<CommandInfo[]> {
@@ -520,7 +537,7 @@ export class ClaudeEngine implements Engine {
 
   async resumeThread(threadId: string, options: ThreadOptions): Promise<Thread> {
     // A session is written only once a prompt reaches Claude; one that never got one opens fresh under the same ID.
-    const exists = await Promise.resolve().then(() => this.sdk.getSessionInfo(threadId, { dir: options.cwd })).then(Boolean, () => true);
+    const exists = await Promise.resolve().then(() => this.sessions.getSessionInfo(threadId, { dir: options.cwd })).then(Boolean, () => true);
     const thread = new ClaudeThread(this, this.sdk, options, threadId, exists);
     await thread.open();
     this.threads.add(thread);
@@ -530,10 +547,10 @@ export class ClaudeEngine implements Engine {
   async forkThread(threadId: string, options: ForkOptions): Promise<Thread> {
     let upToMessageId: string | undefined;
     if (options.throughTurnId) {
-      const messages = await this.sdk.getSessionMessages(threadId, { dir: options.cwd, includeSystemMessages: true });
+      const messages = await this.sessions.getSessionMessages(threadId, { dir: options.cwd, includeSystemMessages: true });
       upToMessageId = lastEntryOfTurn(messages, options.throughTurnId);
     }
-    const forked = await this.sdk.forkSession(threadId, { dir: options.cwd, ...(upToMessageId ? { upToMessageId } : {}), ...(options.title ? { title: options.title } : {}) });
+    const forked = await this.sessions.forkSession(threadId, { dir: options.cwd, ...(upToMessageId ? { upToMessageId } : {}), ...(options.title ? { title: options.title } : {}) });
     const thread = new ClaudeThread(this, this.sdk, options, forked.sessionId, true);
     await thread.open();
     this.threads.add(thread);
@@ -557,7 +574,7 @@ export class ClaudeEngine implements Engine {
     for (const project of await readdir(projects).catch(() => [] as string[])) {
       if ((await readdir(join(projects, project)).catch(() => [] as string[])).some(mine)) holders.push(join(projects, project));
     }
-    await this.sdk.deleteSession(threadId, { dir: options.cwd }).catch(() => undefined);
+    await this.sessions.deleteSession(threadId, { dir: options.cwd }).catch(() => undefined);
     for (const dir of holders) {
       await removeMatching(dir, mine);
       // A project folder this thread emptied goes too; `rmdir` leaves one with anything still in it.
@@ -567,34 +584,49 @@ export class ClaudeEngine implements Engine {
   }
 
   async listThreads(options: ListThreadsOptions = {}): Promise<ThreadSummary[]> {
-    // Claude does not archive sessions, so there are no archived ones to list.
-    if (options.archived) return [];
     const limit = options.limit ?? 50;
     const search = options.search?.toLowerCase();
-    const sessions = await this.sdk.listSessions({ ...(options.cwd ? { dir: options.cwd } : {}), ...(search ? {} : { limit }) });
-    return sessions
-      .map(claudeSummary)
+    const archived = options.archived ?? false;
+    const dir = options.cwd ? { dir: options.cwd } : {};
+    const found = new Map<string, ThreadSummary>();
+    // A search, or a list of the archived ones, can need any session. Otherwise a page of the newest is
+    // enough, and another is read only when archived ones, which the SDK lists with the rest, took places in it.
+    const paged = !search && !archived && limit > 0;
+    const seen = new Set<string>();
+    for (let offset = 0; ; offset += limit) {
+      const sessions = await this.sessions.listSessions({ ...dir, ...(paged ? { limit } : {}), ...(offset ? { offset } : {}) });
+      const before = seen.size;
+      for (const session of sessions) {
+        seen.add(session.sessionId);
+        if ((session.archived === true) === archived) found.set(session.sessionId, claudeSummary(session));
+      }
+      // A page with nothing new in it comes from an SDK that ignores the offset.
+      if (!paged || sessions.length < limit || found.size >= limit || seen.size === before) break;
+    }
+    return [...found.values()]
       .filter((summary) => !search || [summary.title, summary.preview].some((text) => text?.toLowerCase().includes(search)))
       .sort((a, b) => (b.updatedAt?.getTime() ?? 0) - (a.updatedAt?.getTime() ?? 0))
       .slice(0, limit);
   }
 
   async readThread(threadId: string, options: { cwd: string }): Promise<ThreadHistory> {
-    const info = await this.sdk.getSessionInfo(threadId, { dir: options.cwd });
-    const messages = await this.sdk.getSessionMessages(threadId, { dir: options.cwd });
+    const info = await this.sessions.getSessionInfo(threadId, { dir: options.cwd });
+    const messages = await this.sessions.getSessionMessages(threadId, { dir: options.cwd });
     return { ...claudeSummary(info ?? { sessionId: threadId, cwd: options.cwd }), turns: claudeHistory(messages) };
   }
 
   async renameThread(threadId: string, title: string, options: { cwd: string }): Promise<void> {
-    await this.sdk.renameSession(threadId, title, { dir: options.cwd });
+    await this.sessions.renameSession(threadId, title, { dir: options.cwd });
   }
 
-  async archiveThread(_threadId: string, _options: { cwd: string }): Promise<void> {
-    throw new UnsupportedFeatureError("archive threads", "Claude", "keep an archived flag in the app, or delete the thread");
+  async archiveThread(threadId: string, options: { cwd: string }): Promise<void> {
+    if (!this.sessions.archiveSession) throw new UnsupportedFeatureError("archive threads", "Claude", "the SDK given to the engine has no archiveSession");
+    await this.sessions.archiveSession(threadId, { dir: options.cwd });
   }
 
-  async unarchiveThread(_threadId: string, _options: { cwd: string }): Promise<void> {
-    throw new UnsupportedFeatureError("archive threads", "Claude");
+  async unarchiveThread(threadId: string, options: { cwd: string }): Promise<void> {
+    if (!this.sessions.unarchiveSession) throw new UnsupportedFeatureError("archive threads", "Claude", "the SDK given to the engine has no unarchiveSession");
+    await this.sessions.unarchiveSession(threadId, { dir: options.cwd });
   }
 
   async login(): Promise<LoginFlow> {
@@ -633,7 +665,7 @@ export class ClaudeEngine implements Engine {
   }
 
   async config(options: { cwd?: string } = {}): Promise<EffectiveConfig> {
-    const resolved = await this.sdk.resolveSettings({ ...(options.cwd ? { cwd: options.cwd } : {}) });
+    const resolved = await this.sessions.resolveSettings({ ...(options.cwd ? { cwd: options.cwd } : {}) });
     return {
       provider: "claude",
       values: resolved.effective as Record<string, unknown>,
@@ -674,6 +706,7 @@ export class ClaudeEngine implements Engine {
   async close(): Promise<void> {
     await this.closeSpares();
     for (const thread of [...this.threads]) await thread.close().catch(() => undefined);
+    this.elsewhere?.worker.close();
   }
 
   /** Closes the prewarmed threads no startThread has claimed. */
@@ -694,9 +727,23 @@ export class ClaudeEngine implements Engine {
     return this.options.minimumVersion ?? CLAUDE_CODE_MIN_VERSION;
   }
 
-  /** @internal Claude's config folder. */
+  /** @internal Claude's config folder: the one this engine's Claude Code processes use. */
   get configHome(): string {
-    return this.options.configDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+    return this.options.configDir ?? configHomeIn(this.options.env ?? process.env);
+  }
+
+  /**
+   * @internal The SDK's session functions, for this engine's config folder. They look in this process's
+   * own, so for any other they run in a worker with its own environment.
+   */
+  get sessions(): Omit<ClaudeSdk, "query"> {
+    const home = resolve(this.configHome);
+    if (this.options.sdk || home === resolve(configHomeIn(process.env))) return this.sdk;
+    if (this.elsewhere?.home !== home) {
+      this.elsewhere?.worker.close();
+      this.elsewhere = { home, worker: new ClaudeSessionWorker({ ...this.environment(), CLAUDE_CONFIG_DIR: home }) };
+    }
+    return this.elsewhere.worker.calls;
   }
 
   /**
@@ -863,6 +910,17 @@ class ClaudeThread implements Thread {
   private mode?: ThreadMode;
   /** The output schema the running process was started with, as JSON; empty for none. */
   private processSchema = "";
+  /** Whether the running process was started able to skip permissions, and with the tools that write turned off. */
+  private processCanBypass = false;
+  private processReadOnly = false;
+  /**
+   * The session's running totals when the last turn ended, which the next turn's usage is measured from.
+   * Undefined while they aren't known: a process that resumes a session carries on from totals it read
+   * from the transcript, which aren't always those this handle last saw (a process that crashed saved none).
+   */
+  private totals?: ClaudeTotals;
+  /** The totals a resumed process started from, still being read. */
+  private startingTotals?: Promise<ClaudeTotals | undefined>;
   /** Where the next process resumes the session from, after a rewind. */
   private resumeAt?: { at: string; dropsTurn?: string };
   /** A seed still to put before the first message. */
@@ -883,6 +941,12 @@ class ClaudeThread implements Thread {
     this.mode = options.mode;
     this.processSchema = options.outputSchema ? JSON.stringify(options.outputSchema) : "";
     this.seedPending = !resumed && Boolean(options.seed?.turns.length);
+    this.knowMcpServers(options.mcpServers);
+    for (const agent of Object.values(options.agents ?? {})) for (const entry of agent.claude?.mcpServers ?? []) if (typeof entry !== "string") this.knowMcpServers(entry);
+  }
+
+  private knowMcpServers(servers: Record<string, McpServer> | undefined): void {
+    for (const name of Object.keys(servers ?? {})) this.normalizer.mcpServers.add(name);
   }
 
   get activeTurn(): Turn | undefined {
@@ -902,9 +966,12 @@ class ClaudeThread implements Thread {
   async open(): Promise<void> {
     const input = new InputQueue();
     const abortController = new AbortController();
-    const query = this.sdk.query({ prompt: input, options: this.sdkOptions(abortController) });
+    const options = this.sdkOptions(abortController);
+    const query = this.sdk.query({ prompt: input, options });
     this.input = input;
     this.query = query;
+    this.processCanBypass = options.allowDangerouslySkipPermissions === true;
+    this.processReadOnly = this.access === "read-only";
     let init: SDKControlInitializeResponse;
     try {
       init = await query.initializationResult();
@@ -918,6 +985,8 @@ class ClaudeThread implements Thread {
       this.query = undefined;
       throw error;
     }
+    this.totals = this.prompted ? undefined : {};
+    this.startingTotals = this.prompted ? readUsageData(query).then((data) => data?.session?.model_usage, () => undefined) : undefined;
     void this.pump(query);
   }
 
@@ -930,19 +999,8 @@ class ClaudeThread implements Thread {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", "Claude", "use fastMode instead");
         const schema = turnOptions.outputSchema === null ? undefined : (turnOptions.outputSchema ?? this.options.outputSchema);
         const schemaKey = schema ? JSON.stringify(schema) : "";
-        const accessChanged = turnOptions.access !== undefined && turnOptions.access !== this.access;
-        const modeChanged = turnOptions.mode !== undefined && turnOptions.mode !== this.mode;
-        if (turnOptions.access !== undefined) this.access = turnOptions.access;
-        if (turnOptions.mode !== undefined) this.mode = turnOptions.mode;
-        // Both are launch settings: a new process on the same session picks them up.
-        const relaunch = accessChanged || schemaKey !== this.processSchema;
-        this.processSchema = schemaKey;
-        if (relaunch && this.query) await this.relaunch();
+        await this.applySettings(turnOptions.access ?? this.access, turnOptions.mode ?? this.mode, schemaKey);
         const query = await this.ready();
-        if (modeChanged && !relaunch) {
-          const mode = permissionModeFor(this.access, this.mode) ?? "default";
-          await query.setPermissionMode(mode);
-        }
         if (turnOptions.model) await query.setModel(turnOptions.model);
         const flags: Record<string, unknown> = {};
         if (turnOptions.effort) flags.effortLevel = turnOptions.effort;
@@ -951,7 +1009,9 @@ class ClaudeThread implements Thread {
         turn.expectsOutput = Boolean(schema);
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
         this.seedPending = false;
-        this.send(userMessage(await claudeContent(prefixInput(input, preamble)), { uuid: turn.turnId! }));
+        const content = await claudeContent(prefixInput(input, preamble));
+        await this.readTotals();
+        this.send(userMessage(content, { uuid: turn.turnId! }));
       } catch (error) {
         this.failTurn(turn, error);
       }
@@ -963,8 +1023,71 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; compact after it ends.");
     const turn = this.newTurn();
     this.localPrompt = true;
-    void this.ready().then(() => this.send(userMessage("/compact", { uuid: turn.turnId! })), (error) => this.failTurn(turn, error));
+    void this.ready().then(() => this.readTotals()).then(() => this.send(userMessage("/compact", { uuid: turn.turnId! }))).catch((error: unknown) => this.failTurn(turn, error));
     return turn;
+  }
+
+  /**
+   * Gives the process the access, mode and schema a turn asks for. Claude Code switches most of them while it
+   * runs. The rest it takes only at launch, so those restart it, which would stop its background work: with
+   * any running, this throws and changes nothing.
+   */
+  private async applySettings(access: Access | undefined, mode: ThreadMode | undefined, schema: string): Promise<void> {
+    const schemaChanged = schema !== this.processSchema;
+    const accessChanged = access !== this.access;
+    if (!schemaChanged && !accessChanged && mode === this.mode) return;
+    const live = this.query === undefined || (!schemaChanged && await this.switchPermissions(this.query, access, mode, accessChanged));
+    if (!live) {
+      const work = this.normalizer.backgroundWork();
+      if (work.length) {
+        const what = [...(accessChanged ? ["access level"] : []), ...(schemaChanged ? ["output schema"] : [])].join(" and ") || "mode";
+        throw new AgentEngineError(
+          `Claude Code has to restart to change the ${what}, which would stop its background work (${work.map((task) => task.description || task.id).join(", ")}). Wait for that to end or stop it with stopTask(), then send this again.`,
+        );
+      }
+    }
+    this.access = access;
+    this.mode = mode;
+    this.processSchema = schema;
+    if (!live) await this.relaunch();
+  }
+
+  /** Switches the running process's permissions, if it can: false when only a restart will do. */
+  private async switchPermissions(query: Query, access: Access | undefined, mode: ThreadMode | undefined, accessChanged: boolean): Promise<boolean> {
+    // Skipping permissions has to be allowed at launch, and `read-only` turns tools off there.
+    if (access === "full" && !this.processCanBypass) return false;
+    if ((access === "read-only") !== this.processReadOnly) return false;
+    const target = (accessChanged ? this.launchPermissionMode(access, mode) : permissionModeFor(access, mode)) ?? "default";
+    const answer = await query.setPermissionMode(target).catch(() => ({ mode: undefined, refused: true }));
+    return !(answer && "refused" in answer) && (answer?.mode === undefined || answer.mode === target);
+  }
+
+  /** An explicit Claude permission mode wins, except that plan mode is the thread's mode. */
+  private launchPermissionMode(access: Access | undefined, mode: ThreadMode | undefined): PermissionMode | undefined {
+    return mode === "plan" ? "plan" : ((this.options.claude?.permissionMode as PermissionMode | undefined) ?? permissionModeFor(access, mode));
+  }
+
+  /** Before a resumed process's first prompt: waits, briefly, for the totals it started from. */
+  private async readTotals(): Promise<void> {
+    const reading = this.startingTotals;
+    if (!reading) return;
+    this.startingTotals = undefined;
+    let totals: ClaudeTotals | undefined;
+    await bounded(reading.then((read) => (totals = read)), TOTALS_LIMIT_MS);
+    this.totals ??= totals;
+  }
+
+  /**
+   * The tokens used since the last turn ended, from the session's running totals in a result. Undefined when it
+   * isn't known where they stood: this result's totals are then where the next turn is measured from.
+   */
+  private usageSinceLastTurn(result: Record<string, any>): TokenUsage | undefined {
+    const now = result.modelUsage as ClaudeTotals | undefined;
+    // A result for a failed start or a crash carries zeros, or nothing, in place of the totals.
+    if (!now || (result.is_error && !claudeTurnUsage(now, {})?.totalTokens)) return undefined;
+    const before = this.totals;
+    this.totals = now;
+    return before && claudeTurnUsage(now, before);
   }
 
   review(target: ReviewTarget): Turn {
@@ -977,14 +1100,14 @@ class ClaudeThread implements Thread {
   }
 
   async subagentTranscript(agentId: string): Promise<TranscriptEntry[]> {
-    const messages = await this.sdk.getSubagentMessages(this.id, agentId, { dir: this.options.cwd });
-    return claudeTranscript(messages);
+    const messages = await this.engine.sessions.getSubagentMessages(this.id, agentId, { dir: this.options.cwd });
+    return claudeTranscript(messages, this.normalizer.mcpServers);
   }
 
   async lastTurn(): Promise<LastTurn | undefined> {
     if (this.current && !this.current.done) return { turnId: this.current.turnId!, status: "running", text: "" };
     if (this.last) return this.last;
-    const messages = await this.sdk.getSessionMessages(this.id, { dir: this.options.cwd }).catch(() => []);
+    const messages = await this.engine.sessions.getSessionMessages(this.id, { dir: this.options.cwd }).catch(() => []);
     const entries = claudeTranscript(messages.filter((message) => !message.parent_tool_use_id));
     if (!entries.length) return undefined;
     const reply = [...entries].reverse().find((entry) => entry.kind === "message" && entry.role === "assistant");
@@ -1014,7 +1137,7 @@ class ClaudeThread implements Thread {
     if (options.files && !this.options.fileCheckpoints) {
       throw new UnsupportedFeatureError("put files back on rewind", "Claude", "start the thread with fileCheckpoints: true");
     }
-    const messages = await this.sdk.getSessionMessages(this.id, { dir: this.options.cwd, includeSystemMessages: true });
+    const messages = await this.engine.sessions.getSessionMessages(this.id, { dir: this.options.cwd, includeSystemMessages: true });
     const index = messages.findIndex((message) => message.uuid === beforeTurnId);
     if (index < 0 || !isPrompt(messages[index]!)) throw new AgentEngineError(`No turn ${beforeTurnId} on this thread.`);
     const anchor = messages[index - 1]?.uuid;
@@ -1047,11 +1170,11 @@ class ClaudeThread implements Thread {
   }
 
   async history(): Promise<HistoryTurn[]> {
-    return claudeHistory(await this.sdk.getSessionMessages(this.id, { dir: this.options.cwd }));
+    return claudeHistory(await this.engine.sessions.getSessionMessages(this.id, { dir: this.options.cwd }), this.normalizer.mcpServers);
   }
 
   async rename(title: string): Promise<void> {
-    await this.sdk.renameSession(this.id, title, { dir: this.options.cwd });
+    await this.engine.sessions.renameSession(this.id, title, { dir: this.options.cwd });
     this.dispatch({ threadId: this.id, turnId: "", type: "thread.renamed", title });
   }
 
@@ -1091,6 +1214,7 @@ class ClaudeThread implements Thread {
 
   async setMcpServers(servers: Record<string, McpServer>): Promise<McpChangeResult> {
     const result = await (await this.ready()).setMcpServers(claudeMcpServers(servers));
+    this.knowMcpServers(servers);
     return { added: result.added, removed: result.removed, errors: result.errors };
   }
 
@@ -1147,6 +1271,7 @@ class ClaudeThread implements Thread {
     this.closed = true;
     this.cancelRequests();
     clearTimeout(this.giveUp);
+    this.endTasks();
     if (this.current && !this.current.done) this.finish(this.current, { status: "interrupted" });
     this.engine.forget(this);
     this.input?.end();
@@ -1282,7 +1407,13 @@ class ClaudeThread implements Thread {
     this.query = undefined;
     this.input?.end();
     old?.close();
+    this.endTasks();
     await this.open();
+  }
+
+  /** Reports the tasks and subagents that stopped with their process. */
+  private endTasks(): void {
+    for (const event of this.normalizer.processEnded(this.activeTurn ? this.current!.turnId! : "")) this.dispatch(event);
   }
 
   private send(message: SDKUserMessage): void {
@@ -1308,6 +1439,7 @@ class ClaudeThread implements Thread {
     this.query = undefined;
     this.input?.end();
     this.cancelRequests();
+    this.endTasks();
     if (this.current && !this.current.done && !this.closed) {
       // The SDK throws when the process dies; that is a lost connection, not the turn's own failure.
       const lost = failure instanceof AgentEngineError
@@ -1362,7 +1494,7 @@ class ClaudeThread implements Thread {
       // A steer Claude could not fold into this turn runs as the next one; the turn covers both.
       // After an interrupt the turn ends here, and anything still queued runs as a new turn.
       if (!this.interruptRequested && typeof m.queued_turn_count === "number" && m.queued_turn_count > 0) return;
-      const usage = claudeUsage(m.modelUsage);
+      const usage = this.usageSinceLastTurn(m);
       if (this.interruptRequested) this.finish(turn, { status: "interrupted", usage });
       else if (m.subtype === "success" && !m.is_error) {
         const text = String(m.result ?? this.lastText);
@@ -1376,6 +1508,9 @@ class ClaudeThread implements Thread {
           : classifyClaudeError(detail, this.normalizer.assistantError, this.normalizer.lastLimit);
         this.finish(turn, { status: "failed", usage, error });
       }
+    } else if (m.type === "result") {
+      // The turn this answers has already ended, such as one stopped for the wrong model. Its tokens aren't the next one's.
+      this.usageSinceLastTurn(m);
     }
   }
 
@@ -1396,7 +1531,7 @@ class ClaudeThread implements Thread {
     return !echoed;
   }
 
-  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; text?: string; output?: unknown; usage?: ReturnType<typeof claudeUsage>; error?: TurnResult["error"] }): void {
+  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; text?: string; output?: unknown; usage?: TokenUsage; error?: TurnResult["error"] }): void {
     if (turn.done) return;
     if (turn === this.current) {
       this.pendingStop = undefined;
@@ -1453,8 +1588,7 @@ class ClaudeThread implements Thread {
     const access = this.access;
     const settings: Record<string, unknown> = {};
     if (options.fastMode !== undefined) settings.fastMode = options.fastMode;
-    // An explicit Claude permission mode wins, except that plan mode is the thread's mode.
-    const permissionMode = this.mode === "plan" ? "plan" : (claude.permissionMode ?? permissionModeFor(access, this.mode));
+    const permissionMode = this.launchPermissionMode(access, this.mode);
     const disallowed = [...(access === "read-only" ? WRITE_TOOLS : []), ...(claude.disallowedTools ?? [])];
     const limits = options.limits ?? {};
     const schema = this.processSchema ? JSON.parse(this.processSchema) as Record<string, unknown> : undefined;

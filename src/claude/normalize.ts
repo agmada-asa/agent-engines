@@ -65,6 +65,38 @@ export function claudeUsage(modelUsage: Readonly<Record<string, ModelUsage>> | u
   };
 }
 
+/** Claude's running totals for a session, by model. */
+export type ClaudeTotals = Readonly<Record<string, ModelUsage>>;
+
+/** Every token a model was sent or wrote. */
+function tokensOf(usage: ModelUsage | undefined): number {
+  return usage ? usage.inputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens + usage.outputTokens : 0;
+}
+
+/**
+ * One turn's tokens: what Claude's running totals grew by since `before`. The
+ * context window is that of the models this turn used. A total that fell means
+ * the session's count started again (`/clear`), so all of `now` is new.
+ */
+export function claudeTurnUsage(now: ClaudeTotals, before: ClaudeTotals): TokenUsage | undefined {
+  const restarted = Object.entries(before).some(([model, usage]) => tokensOf(now[model]) < tokensOf(usage));
+  const spent = Object.entries(now).map(([model, usage]): [string, ModelUsage] => {
+    const earlier = restarted ? undefined : before[model];
+    if (!earlier) return [model, usage];
+    const grown = (key: "inputTokens" | "outputTokens" | "cacheReadInputTokens" | "cacheCreationInputTokens") => Math.max(0, usage[key] - earlier[key]);
+    return [model, {
+      ...usage,
+      inputTokens: grown("inputTokens"),
+      outputTokens: grown("outputTokens"),
+      cacheReadInputTokens: grown("cacheReadInputTokens"),
+      cacheCreationInputTokens: grown("cacheCreationInputTokens"),
+      thinkingTokens: Math.max(0, (usage.thinkingTokens ?? 0) - (earlier.thinkingTokens ?? 0)),
+    }];
+  });
+  const used = spent.filter(([, usage]) => tokensOf(usage) > 0);
+  return claudeUsage(Object.fromEntries(used.length ? used : spent));
+}
+
 /** A Claude subscription rate limit report in the neutral shape. */
 export function claudeRateLimit(info: Json | undefined): RateLimit | undefined {
   if (!info) return undefined;
@@ -104,10 +136,21 @@ interface StreamingTool {
   reported: number;
 }
 
-/** A Claude tool_use block as a neutral tool call. */
-export function claudeTool(name: string, input: unknown): ToolCall {
+/** An MCP server's name as Claude Code writes it in its tools' names. */
+function mcpNamespace(server: string): string {
+  return server.replace(/[^A-Za-z0-9_-]/gu, "_");
+}
+
+/**
+ * A Claude tool_use block as a neutral tool call. An MCP tool is named
+ * `mcp__<server>__<tool>`, and either part can hold a `__` of its own, so the
+ * server is the longest of `servers` that fits. Without one, the name is split
+ * at the first `__`.
+ */
+export function claudeTool(name: string, input: unknown, servers: Iterable<string> = []): ToolCall {
   if (name.startsWith("mcp__")) {
-    const [, server] = name.split("__");
+    const known = [...servers].map(mcpNamespace).filter((server) => name.startsWith(`mcp__${server}__`)).sort((a, b) => b.length - a.length)[0];
+    const server = known ?? name.split("__")[1];
     return { kind: "mcp", name, ...(server ? { server } : {}), input };
   }
   if (name === "Bash") return { kind: "command", name, input };
@@ -196,6 +239,10 @@ export class ClaudeNormalizer {
   private readonly endedTasks = new Set<string>();
   /** What each task and subagent is, for `Thread.tasks`. */
   private readonly taskInfo = new Map<string, TaskInfo>();
+  /** Claude's own list of live background tasks, whole each time; undefined until this process sends one. */
+  private background?: Array<{ id: string; description: string; ambient: boolean }>;
+  /** MCP servers the session may have, by name, to tell a server's name from its tool's. */
+  readonly mcpServers = new Set<string>();
   /** message id → block index → item id, for streamed blocks. */
   private readonly streamBlocks = new Map<string, Map<number, string>>();
   /** message id → block type → count, so streamed and whole blocks get the same item IDs. */
@@ -215,6 +262,28 @@ export class ClaudeNormalizer {
   /** Tasks and subagents still running, as far as this thread saw. */
   runningTasks(): TaskInfo[] {
     return [...this.taskInfo.values()].filter((task) => task.status === "running" || task.status === "pending" || task.status === "paused");
+  }
+
+  /**
+   * Work that stopping the process would lose, for a caller deciding whether it
+   * may. Claude's list is used once it has sent one, since a task whose end was
+   * missed can't linger there. Watchers it calls ambient are no work.
+   */
+  backgroundWork(): Array<{ id: string; description: string }> {
+    const running = this.runningTasks();
+    if (!this.background) return running;
+    return this.background.filter((task) => !task.ambient && (!this.taskInfo.has(task.id) || running.some(({ id }) => id === task.id)));
+  }
+
+  /**
+   * The process is gone: ends every task and subagent still open, since nothing will report on them again.
+   * One that was killed can leave a shell command running on its own.
+   */
+  processEnded(turnId: string): AgentEvent[] {
+    this.background = undefined;
+    const base = { threadId: this.threadId, turnId };
+    const end = { status: "stopped", summary: "Its Claude Code process ended." };
+    return this.runningTasks().flatMap(({ id }) => this.ended({ ...end, task_id: id }, base));
   }
 
   /** Clears per-turn state. */
@@ -334,7 +403,8 @@ export class ClaudeNormalizer {
         events.push({ ...base, type: "reasoning.done", itemId: this.itemId(this.wholeCounts, messageId, "thinking"), text: block.thinking });
       } else if (TOOL_BLOCKS.has(block?.type)) {
         const name = toolUseName(block);
-        const tool = claudeTool(name, block.input);
+        if (block.type === "mcp_tool_use") this.mcpServers.add(String(block.server_name));
+        const tool = claudeTool(name, block.input, this.mcpServers);
         this.tools.set(String(block.id), tool);
         events.push({ ...base, type: "tool.started", itemId: String(block.id), tool });
         const steps = name === "TodoWrite" ? todoSteps(block.input) : undefined;
@@ -419,16 +489,11 @@ export class ClaudeNormalizer {
         };
         return Object.keys(update).length ? [{ ...this.taskBase(base, String(m.task_id)), type: "task.progress", taskId: String(m.task_id), ...update }] : [];
       }
-      case "task_notification": {
-        const id = String(m.task_id);
-        if (this.tasks.has(id)) return this.taskEnded(m, base, id);
-        if (!this.subagents.has(id) || this.endedSubagents.has(id)) return [];
-        this.endedSubagents.add(id);
-        const status = m.status === "completed" ? "completed" : m.status === "failed" ? "failed" : "stopped";
-        const known = this.taskInfo.get(id);
-        if (known) known.status = status;
-        return [{ ...base, type: "subagent.ended", subagentId: id, status, ...(typeof m.summary === "string" && m.summary ? { summary: m.summary } : {}) }];
-      }
+      case "task_notification":
+        return this.ended(m, base);
+      case "background_tasks_changed":
+        this.background = (Array.isArray(m.tasks) ? m.tasks : []).map((task: Json) => ({ id: String(task.task_id), description: String(task.description ?? ""), ambient: task.ambient === true }));
+        return [];
       case "compact_boundary": {
         const meta = record(m.compact_metadata) ?? {};
         return [{
@@ -497,6 +562,7 @@ export class ClaudeNormalizer {
           raw: m,
         }];
       case "init":
+        for (const server of Array.isArray(m.mcp_servers) ? m.mcp_servers : []) if (typeof server?.name === "string") this.mcpServers.add(server.name);
         return (Array.isArray(m.mcp_servers) ? m.mcp_servers : []).map((server: Json) => ({ ...base, type: "mcp.status" as const, server: String(server?.name ?? ""), status: String(server?.status ?? "unknown") }));
       default:
         return [];
@@ -524,6 +590,18 @@ export class ClaudeNormalizer {
   private taskBase(base: { threadId: string; turnId: string }, id: string): { threadId: string; turnId: string; agentId?: string } {
     const parent = this.tasks.get(id);
     return parent ? { ...base, agentId: parent } : base;
+  }
+
+  /** A task or subagent ending, once. */
+  private ended(m: Json, base: { threadId: string; turnId: string }): AgentEvent[] {
+    const id = String(m.task_id);
+    if (this.tasks.has(id)) return this.taskEnded(m, base, id);
+    if (!this.subagents.has(id) || this.endedSubagents.has(id)) return [];
+    this.endedSubagents.add(id);
+    const status = m.status === "completed" ? "completed" : m.status === "failed" ? "failed" : "stopped";
+    const known = this.taskInfo.get(id);
+    if (known) known.status = status;
+    return [{ ...base, type: "subagent.ended", subagentId: id, status, ...(typeof m.summary === "string" && m.summary ? { summary: m.summary } : {}) }];
   }
 
   private taskEnded(m: Json, base: { threadId: string; turnId: string }, id: string): AgentEvent[] {
@@ -566,8 +644,8 @@ function fileChange(tool: ToolCall, result: Json | undefined): FileChange | unde
   return { path, kind: "update", ...(diff ? { diff } : {}) };
 }
 
-/** Stored session messages (a subagent's transcript) as transcript entries. */
-export function claudeTranscript(messages: ReadonlyArray<{ type: string; message: unknown }>): TranscriptEntry[] {
+/** Stored session messages (a subagent's transcript) as transcript entries. `servers` are the MCP servers known, as for `claudeTool`. */
+export function claudeTranscript(messages: ReadonlyArray<{ type: string; message: unknown }>, servers?: Iterable<string>): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   const tools = new Map<string, Extract<TranscriptEntry, { kind: "tool" }>>();
   for (const entry of messages) {
@@ -592,7 +670,7 @@ export function claudeTranscript(messages: ReadonlyArray<{ type: string; message
         if (block?.type === "text" && block.text?.trim()) entries.push({ kind: "message", role: "assistant", text: block.text });
         else if (block?.type === "thinking" && block.thinking?.trim()) entries.push({ kind: "reasoning", text: block.thinking });
         else if (block?.type === "tool_use") {
-          const tool: Extract<TranscriptEntry, { kind: "tool" }> = { kind: "tool", tool: claudeTool(String(block.name), block.input) };
+          const tool: Extract<TranscriptEntry, { kind: "tool" }> = { kind: "tool", tool: claudeTool(String(block.name), block.input, servers) };
           tools.set(String(block.id), tool);
           entries.push(tool);
         }
@@ -615,12 +693,12 @@ export function isPrompt(message: { type: string; message: unknown; parent_tool_
  * A stored session as turns. A turn starts at each prompt and its ID is the
  * prompt's UUID, which is the turn ID the engine gave it.
  */
-export function claudeHistory(messages: ReadonlyArray<{ type: string; uuid: string; message: unknown; parent_tool_use_id?: string | null }>): HistoryTurn[] {
+export function claudeHistory(messages: ReadonlyArray<{ type: string; uuid: string; message: unknown; parent_tool_use_id?: string | null }>, servers?: Iterable<string>): HistoryTurn[] {
   const turns: HistoryTurn[] = [];
   let group: typeof messages[number][] = [];
   const flush = () => {
     if (!group.length) return;
-    const entries = claudeTranscript(group);
+    const entries = claudeTranscript(group, servers);
     const answered = entries.some((entry) => entry.kind === "message" && entry.role === "assistant");
     turns.push({ id: group[0]!.uuid, status: answered ? "completed" : "unknown", entries });
     group = [];

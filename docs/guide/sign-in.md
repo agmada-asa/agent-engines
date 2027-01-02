@@ -41,6 +41,8 @@ Give each engine its own home to run two accounts side by side, each with its ow
 - Codex: `CodexEngineOptions.home` (`CODEX_HOME`)
 - Claude: `ClaudeEngineOptions.configDir` (`CLAUDE_CONFIG_DIR`)
 
+Threads, history, settings and every call that lists, reads, renames, archives, forks or deletes a thread use that home, and two engines can work at the same time. Claude's session functions only read the folder in their own process's environment, so for any other folder the engine runs them in a worker thread. The worker starts on the first such call, which takes about 0.1 seconds longer, and stops after a minute without one.
+
 ## Reading plan limits
 
 `engine.usage()` reads the signed-in plan's windows without a model call, using Codex's `account/rateLimits/read` and the data behind Claude's `/usage`.

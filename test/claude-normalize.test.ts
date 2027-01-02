@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ClaudeNormalizer, claudeRateLimit, claudeTranscript, claudeUsage, classifyClaudeError } from "../src/claude/normalize.ts";
+import { ClaudeNormalizer, claudeRateLimit, claudeTool, claudeTranscript, claudeUsage, classifyClaudeError } from "../src/claude/normalize.ts";
 import type { SDKMessage, SDKSessionWritesLostMessage } from "@anthropic-ai/claude-agent-sdk";
 
 const S = "session-1";
@@ -279,6 +279,26 @@ test("claudeUsage sums models and keeps the context window", () => {
     b: { inputTokens: 1, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: 0, contextWindow: 1000000, maxOutputTokens: 1 },
   }), { inputTokens: 14, cachedInputTokens: 2, outputTokens: 6, reasoningOutputTokens: 3, totalTokens: 20, contextWindow: 1000000 });
   assert.equal(claudeUsage({}), undefined);
+});
+
+test("an MCP server with __ in its name keeps the whole name", () => {
+  const server = (name: string, servers?: string[]) => (claudeTool(name, {}, servers) as { server?: string }).server;
+  assert.equal(server("mcp__team__wiki__search", ["team__wiki"]), "team__wiki");
+  // The longest server that fits wins, whichever order they come in.
+  assert.equal(server("mcp__team__wiki__search", ["team", "team__wiki"]), "team__wiki");
+  assert.equal(server("mcp__team__wiki__search", ["team__wiki", "team"]), "team__wiki");
+  // A tool can have `__` in its name too.
+  assert.equal(server("mcp__team__wiki__search", ["team"]), "team");
+  // Claude Code writes characters a tool name can't have as `_`.
+  assert.equal(server("mcp__my_notes__v2__search", ["my notes__v2"]), "my_notes__v2");
+  // With no server known, the first `__` ends the name, as before.
+  assert.equal(server("mcp__notes__search"), "notes");
+
+  // The servers come from the session's own list.
+  const n = new ClaudeNormalizer(S);
+  n.normalize(msg({ type: "system", subtype: "init", model: "m", mcp_servers: [{ name: "team__wiki", status: "connected" }] }), "t");
+  const [started] = n.normalize(msg({ type: "assistant", parent_tool_use_id: null, message: { id: "m1", content: [{ type: "tool_use", id: "c1", name: "mcp__team__wiki__search", input: {} }] } }), "t");
+  assert.deepEqual(started, { threadId: S, turnId: "t", type: "tool.started", itemId: "c1", tool: { kind: "mcp", name: "mcp__team__wiki__search", server: "team__wiki", input: {} } });
 });
 
 test("claudeTranscript pairs tool calls with results", () => {

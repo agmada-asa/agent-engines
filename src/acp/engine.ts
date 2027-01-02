@@ -57,6 +57,7 @@ import type {
   ThreadOptions,
   ThreadSetting,
   ThreadSummary,
+  TokenUsage,
   TranscriptEntry,
   Turn,
   TurnInput,
@@ -64,8 +65,9 @@ import type {
   TurnResult,
   UsageReport,
 } from "../types.ts";
+import { addUsage } from "../usage.ts";
 import { ACP_PROTOCOL_VERSION, AcpClient, AcpRpcError, type SpawnAcpProcess } from "./client.ts";
-import { AcpNormalizer, acpSettings, namesNoOperation } from "./normalize.ts";
+import { AcpNormalizer, acpSettings, acpUsage, isQuotaError, namesNoOperation } from "./normalize.ts";
 
 type Json = Record<string, any>;
 
@@ -726,6 +728,8 @@ class AcpThread implements Thread {
     const text = typeof input === "string" ? input : input.text;
     const turn = this.newTurn(text);
     void (async () => {
+      // A turn can take several prompts (an answer in the user's own words is one), each with its own count.
+      let usage: TokenUsage | undefined;
       try {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", this.engine.name);
         const client = await this.ready();
@@ -741,7 +745,8 @@ class AcpThread implements Thread {
         for (;;) {
           const response = await client.request<Json>("session/prompt", { sessionId: this.id, prompt }, { timeoutMs: 0 });
           if (turn.done || this.current !== turn) return;
-          if (this.interrupting) return this.finish(turn, { status: "interrupted" });
+          usage = addUsage(usage, acpUsage(response?.usage));
+          if (this.interrupting) return this.finish(turn, { status: "interrupted", usage });
           const followUp = this.followUp;
           this.followUp = undefined;
           if (followUp !== undefined) {
@@ -749,10 +754,10 @@ class AcpThread implements Thread {
             continue;
           }
           const stopReason = String(response?.stopReason ?? "end_turn");
-          return this.settle(turn, stopReason);
+          return this.settle(turn, stopReason, usage);
         }
       } catch (error) {
-        this.failTurn(turn, error);
+        this.failTurn(turn, error, usage);
       }
     })();
     return turn;
@@ -1122,37 +1127,39 @@ class AcpThread implements Thread {
   }
 
   /** Ends a turn from its prompt's stop reason. */
-  private settle(turn: TurnHandle, stopReason: string): void {
-    if (stopReason === "cancelled") return this.finish(turn, { status: "interrupted" });
-    if (stopReason === "end_turn") return this.finish(turn, { status: "completed" });
+  private settle(turn: TurnHandle, stopReason: string, usage: TokenUsage | undefined): void {
+    if (stopReason === "cancelled") return this.finish(turn, { status: "interrupted", usage });
+    if (stopReason === "end_turn") return this.finish(turn, { status: "completed", usage });
     if (stopReason === "refusal") {
       this.dispatch({ threadId: this.id, turnId: turn.turnId!, type: "notice", kind: "refusal", message: `${this.engine.name} declined this request.` });
-      return this.finish(turn, { status: "failed", error: { kind: "policy", message: `${this.engine.name} declined this request.` } });
+      return this.finish(turn, { status: "failed", usage, error: { kind: "policy", message: `${this.engine.name} declined this request.` } });
     }
     // max_tokens and max_turn_requests are the agent's own limits.
-    this.finish(turn, { status: "failed", error: { kind: "limit", message: `${this.engine.name} stopped: ${stopReason}.` } });
+    this.finish(turn, { status: "failed", usage, error: { kind: "limit", message: `${this.engine.name} stopped: ${stopReason}.` } });
   }
 
-  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; error?: TurnResult["error"] }): void {
+  private finish(turn: TurnHandle, outcome: { status: TurnResult["status"]; usage?: TokenUsage; error?: TurnResult["error"] }): void {
     if (turn.done) return;
     this.followUp = undefined;
     for (const event of this.normalizer.endTurn(outcome.status === "failed" ? "failed" : outcome.status)) this.dispatch(event);
     const base = { threadId: this.id, turnId: turn.turnId! };
     const text = outcome.status === "failed" ? "" : this.normalizer.reply;
+    const usage = outcome.usage ? { usage: outcome.usage } : {};
     const event: AgentEvent = outcome.status === "failed"
-      ? { ...base, type: "turn.failed", error: outcome.error ?? { kind: "other", message: "The turn failed." } }
-      : { ...base, type: "turn.completed", status: outcome.status, text };
+      ? { ...base, type: "turn.failed", error: outcome.error ?? { kind: "other", message: "The turn failed." }, ...usage }
+      : { ...base, type: "turn.completed", status: outcome.status, text, ...usage };
     this.dispatch(event);
     this.cancelRequests();
     this.last = { turnId: base.turnId, status: outcome.status, text };
-    turn.finish({ ...base, status: outcome.status, text, ...(outcome.error ? { error: outcome.error } : {}) });
+    turn.finish({ ...base, status: outcome.status, text, ...usage, ...(outcome.error ? { error: outcome.error } : {}) });
   }
 
-  private failTurn(turn: TurnHandle, error: unknown): void {
+  private failTurn(turn: TurnHandle, error: unknown, usage?: TokenUsage): void {
     const failure = turnError(error);
     // ACP's "authentication required" JSON-RPC error.
     if (error instanceof AcpRpcError && error.code === -32000) failure.kind = "auth";
-    this.finish(turn, { status: "failed", error: failure });
+    else if (error instanceof AcpRpcError && isQuotaError(error)) failure.kind = "usage-limit";
+    this.finish(turn, { status: "failed", usage, error: failure });
   }
 
   private dispatch(event: AgentEvent): void {

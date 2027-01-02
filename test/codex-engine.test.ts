@@ -552,6 +552,30 @@ test("a crash fails the running turn; the next turn starts a fresh child and res
   await engine.close();
 });
 
+test("a crash ends the running subagents, and the failed turn says what it had used", async () => {
+  const { spawn, children } = fakeSpawner(handlers({ "thread/backgroundTerminals/list": () => ({ data: [], nextCursor: null }) }));
+  const engine = new CodexEngine({ spawnProcess: spawn });
+  const thread = await engine.startThread({ cwd: "/tmp", model: "gpt-6-luna" });
+  const turn = thread.run("Hi");
+  const turnId = await turn.id;
+  const server = children[0];
+  const counts = { inputTokens: 90, cachedInputTokens: 0, outputTokens: 10, reasoningOutputTokens: 0, totalTokens: 100 };
+  server.notify("item/started", { threadId: THREAD, turnId, item: { type: "subAgentActivity", id: "s", kind: "started", agentThreadId: "child", agentPath: "/root/child" } });
+  server.notify("item/completed", { threadId: THREAD, turnId, item: { type: "agentMessage", id: "m", text: "Looking" } });
+  server.notify("thread/tokenUsage/updated", { threadId: THREAD, turnId, tokenUsage: { total: counts, last: counts, modelContextWindow: 400_000 } });
+  server.exit();
+  const events: AgentEvent[] = [];
+  for await (const event of turn) events.push(event);
+  assert.deepEqual(events.filter((event) => event.type === "subagent.ended"), [
+    { threadId: THREAD, turnId, type: "subagent.ended", subagentId: "child", status: "stopped", summary: "The Codex app-server ended." },
+  ]);
+  const failed = await turn.result;
+  assert.equal(failed.error?.kind, "connection");
+  assert.equal(failed.usage?.totalTokens, 100);
+  assert.deepEqual(await thread.tasks(), []);
+  await engine.close();
+});
+
 test("resumeThread resumes by ID and a different model is refused", async () => {
   const { spawn } = fakeSpawner(handlers({ "thread/resume": (params: any) => ({ thread: { id: params.threadId }, model: "gpt-6-sol" }) }));
   const engine = new CodexEngine({ spawnProcess: spawn });
