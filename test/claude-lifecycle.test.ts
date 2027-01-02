@@ -261,6 +261,29 @@ test("with Infinity, an error Claude gives for the Stop is thrown, and the turn 
   await engine.close();
 });
 
+test("a seed goes with the first prompt that runs, whether the one before was never sent or was handed back", async () => {
+  const seed = { provider: "codex", threadId: "old", turns: [{ entries: [{ kind: "message", role: "user", text: "Remember blue" }] }] } as never;
+  const sent = (query: FakeQuery) => query.inputs.map((input) => JSON.stringify(input.message).includes("Remember blue"));
+  const { thread, engine, query } = await open({}, { seed });
+  const turn = thread.run("One");
+  await turn.interrupt();
+  assert.equal((await turn.result).prompt, "dropped");
+  thread.run("Two");
+  await until(() => query().inputs.length === 1);
+  assert.deepEqual(sent(query()), [true]);
+  await engine.close();
+
+  const back = await open({ onUser: () => undefined, onInterrupt: (fake) => ({ still_queued: [String(fake.inputs[0]!.uuid)] }), onCancel: () => true }, { seed });
+  const first = back.thread.run("One");
+  await until(() => back.query().inputs.length === 1);
+  await first.interrupt();
+  assert.equal((await first.result).prompt, "dropped");
+  back.thread.run("Two");
+  await until(() => back.query().inputs.length === 2);
+  assert.deepEqual(sent(back.query()), [true, true]);
+  await back.engine.close();
+});
+
 test("a stopped turn's access doesn't reach the turn after it", async () => {
   const { thread, engine, query } = await open({ onInterrupt: () => undefined }, { access: "ask" });
   let answer!: () => void;

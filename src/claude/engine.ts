@@ -965,6 +965,8 @@ class ClaudeThread implements Thread {
   private resumeAt?: { at: string; dropsTurn?: string };
   /** A seed still to put before the first message. */
   private seedPending: boolean;
+  /** The turn whose prompt carries the seed. If that prompt never ran, the next one carries it. */
+  private seeding?: TurnHandle;
 
   constructor(
     private readonly engine: ClaudeEngine,
@@ -1079,7 +1081,9 @@ class ClaudeThread implements Thread {
         }
         if (turnOptions.model) this.expectModel();
         turn.expectsOutput = Boolean(schema);
+        if (turn.done) return;
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
+        if (preamble) this.seeding = turn;
         this.seedPending = false;
         await this.sendPrompt(turn, await claudeContent(prefixInput(input, preamble)));
       } catch (error) {
@@ -1862,6 +1866,10 @@ class ClaudeThread implements Thread {
       this.followOn();
       // Claude saves a prompt as it starts on it, so one it started is kept unless the process died with it.
       if (turn.prompt === "unknown" && this.promptStarted && this.query) turn.prompt = "kept";
+    }
+    if (this.seeding === turn) {
+      this.seedPending = turn.prompt === "dropped";
+      this.seeding = undefined;
     }
     this.steers.endOfTurn(turn.turnId!, outcome.unread ?? (this.receipts ? "held" : "unknown"));
     const base = { threadId: this.id, turnId: turn.turnId! };

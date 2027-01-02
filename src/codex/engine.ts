@@ -1192,6 +1192,8 @@ class CodexThread implements Thread {
   private requestedModel?: string;
   /** The model serving the thread, as Codex reported it; plan mode settings name it. */
   private model?: string;
+  /** The model Codex last took for the thread. A turn can be stopped after it set `model` and before Codex heard of it. */
+  private acceptedModel?: string;
   private access?: Access;
   private accessChanged = false;
   private mode?: ThreadMode;
@@ -1291,7 +1293,7 @@ class CodexThread implements Thread {
     if (this.requestedModel && options.strictModel !== false && response.model !== this.requestedModel) {
       throw new RuntimeModelSubstitutionError(this.requestedModel, response.model);
     }
-    this.model = response.model;
+    this.model = this.acceptedModel = response.model;
     const accepted = typeof response.serviceTier === "string" || response.serviceTier === null ? response.serviceTier : undefined;
     this.tierSelection = tierSelection(this.requestedServiceTier, accepted);
     this.dispatch({ threadId: this.id, turnId: "", type: "service-tier.updated", scope: "thread", serviceTier: this.serviceTier });
@@ -1960,8 +1962,10 @@ class CodexThread implements Thread {
         this.accessChanged = true;
       }
       if (turnOptions.mode !== undefined) this.mode = turnOptions.mode;
-      const modelChanged = Boolean(turnOptions.model && turnOptions.model !== this.model);
+      const before = { model: this.model, requestedModel: this.requestedModel };
       if (turnOptions.model) this.model = this.requestedModel = turnOptions.model;
+      const modelChanged = this.model !== this.acceptedModel;
+      const model = turnOptions.model || (modelChanged ? this.model : undefined);
       const tier = requestedTier(turnOptions);
       const requested = tier !== undefined ? tier : this.requestedServiceTier;
       turn.serviceTier = requested !== undefined ? tierSelection(requested) : undefined;
@@ -1975,7 +1979,7 @@ class CodexThread implements Thread {
         threadId: this.id,
         clientUserMessageId: turn.messageId,
         input: await codexInput(input),
-        ...(turnOptions.model ? { model: turnOptions.model } : {}),
+        ...(model ? { model } : {}),
         ...(effort ? { effort: effort as TurnStartParams["effort"] } : {}),
         ...(requested !== undefined ? { serviceTier: requested } : {}),
         ...turnPolicy(this.options, this.access, this.accessChanged),
@@ -1985,7 +1989,15 @@ class CodexThread implements Thread {
       await this.begin(turn, async (client) => {
         if (modelChanged || requested !== this.requestedServiceTier) this.tierSelection = tierSelection(requested);
         this.requestedServiceTier = requested;
-        const response = await client.request<TurnStartResponse>("turn/start", params);
+        let response: TurnStartResponse;
+        try {
+          response = await client.request<TurnStartResponse>("turn/start", params);
+        } catch (error) {
+          // Refused, perhaps for its model, which later turns mustn't be sent with.
+          if (error instanceof CodexRpcError && !isUnloaded(error)) Object.assign(this, before);
+          throw error;
+        }
+        if (model) this.acceptedModel = model;
         await this.begun(turn, response.turn.id, tree);
       }, async (client) => {
         // Codex takes a mode as a thread setting, not per turn; with no instructions given it uses its own for the mode.
@@ -2081,7 +2093,11 @@ class CodexThread implements Thread {
         return;
       } catch (error) {
         // No answer yet isn't a refusal: Codex has been asked, and the turn's end is still to come.
-        if (turn && error instanceof RuntimeConnectionError && !client.isClosed) return;
+        if (error instanceof RuntimeConnectionError && !client.isClosed && !this.closed) {
+          if (turn) return;
+          // With no handle on the turn, only Codex's answer says it has ended, so it's asked again.
+          continue;
+        }
         if (!isNotRunning(error)) throw error;
       }
       if (!turn || turn.done) return;

@@ -377,6 +377,48 @@ test("a turn after one that was stopped while Codex was changing the mode still 
   await engine.close();
 });
 
+test("a model chosen by a turn stopped before Codex heard of it goes with the next turn, and a refused one doesn't", async () => {
+  let refuse = false;
+  let turns = 0;
+  let answer: (() => void) | undefined;
+  const { engine, server } = rig({
+    "turn/start": () => (refuse ? new Error("no such model") : { turn: { id: `turn-${++turns}`, items: [], status: "inProgress" } }),
+    "thread/settings/update": (_params, fake) => {
+      const { id } = fake.received.at(-1);
+      answer = () => fake.raw(`${JSON.stringify({ id, result: {} })}\n`);
+      return NO_REPLY;
+    },
+  });
+  const thread = await engine.startThread({ cwd: CWD, model: "gpt-6-luna" });
+  const turn = thread.run("One", { model: "gpt-6-sol", mode: "plan" });
+  await until(() => answer !== undefined);
+  await turn.interrupt();
+  answer!();
+  const run = async (options = {}) => {
+    const next = thread.run("Next", options);
+    if (!refuse) end(server(), "t1", await next.id);
+    return (await next.result).status;
+  };
+  assert.deepEqual([await run(), await run()], ["completed", "completed"]);
+  refuse = true;
+  assert.equal(await run({ model: "nonsense" }), "failed");
+  refuse = false;
+  assert.equal(await run(), "completed");
+  assert.deepEqual(server().requests("turn/start").map(({ model }) => model), ["gpt-6-sol", undefined, "nonsense", undefined]);
+  assert.equal((await thread.planChange({ cwd: CWD, model: "gpt-6-sol", mode: "plan" })).how, "none");
+  await engine.close();
+});
+
+test("interruptTurn goes on waiting for Codex past a request's own limit, then forces", async () => {
+  const { engine, server } = rig({ "turn/interrupt": () => NO_REPLY }, { requestTimeoutMs: 20 });
+  const thread = await engine.resumeThread("t1", { cwd: CWD });
+  const started = Date.now();
+  await thread.interruptTurn("from-before", { forceAfterMs: 100, scope: "turn" });
+  assert.ok(Date.now() - started >= 95);
+  assert.equal(server().exited, true);
+  await engine.close();
+});
+
 test("an idle thread's background command keeps the process, however long the others take to check, and a stuck thread doesn't", async () => {
   let asking = 0;
   let most = 0;
