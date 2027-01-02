@@ -919,6 +919,8 @@ class ClaudeThread implements Thread {
    * from the transcript, which aren't always those this handle last saw (a process that crashed saved none).
    */
   private totals?: ClaudeTotals;
+  /** Settles once the latest turn's own prompt has gone to Claude, or can't. */
+  private prompting?: Promise<void>;
   /** The totals a resumed process started from, still being read. */
   private startingTotals?: Promise<ClaudeTotals | undefined>;
   /** Where the next process resumes the session from, after a rewind. */
@@ -995,7 +997,7 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; steer it or wait for it to end.");
     const turn = this.newTurn();
     this.localPrompt = (typeof input === "string" ? input : input.text).trimStart().startsWith("/");
-    void (async () => {
+    this.prompting = (async () => {
       try {
         if (turnOptions.serviceTier !== undefined) throw new UnsupportedFeatureError("select a service tier", "Claude", "use fastMode instead");
         const schema = turnOptions.outputSchema === null ? undefined : (turnOptions.outputSchema ?? this.options.outputSchema);
@@ -1010,11 +1012,7 @@ class ClaudeThread implements Thread {
         turn.expectsOutput = Boolean(schema);
         const preamble = this.seedPending && this.options.seed ? seedPreamble(this.options.seed) : "";
         this.seedPending = false;
-        const content = await claudeContent(prefixInput(input, preamble));
-        await this.readTotals();
-        // The process can die, or the thread close, while this waits. That ended the turn, so its prompt mustn't run.
-        if (turn.done) return;
-        this.send(userMessage(content, { uuid: turn.turnId! }));
+        await this.sendPrompt(turn, await claudeContent(prefixInput(input, preamble)));
       } catch (error) {
         this.failTurn(turn, error);
       }
@@ -1026,8 +1024,19 @@ class ClaudeThread implements Thread {
     if (this.activeTurn) throw new AgentEngineError("A turn is already running on this thread; compact after it ends.");
     const turn = this.newTurn();
     this.localPrompt = true;
-    void this.ready().then(() => this.readTotals()).then(() => turn.done || this.send(userMessage("/compact", { uuid: turn.turnId! }))).catch((error: unknown) => this.failTurn(turn, error));
+    this.prompting = this.ready().then(() => this.sendPrompt(turn, "/compact")).catch((error: unknown) => this.failTurn(turn, error));
     return turn;
+  }
+
+  /** Sends a turn's own prompt, once it's known what the session had used before it. */
+  private async sendPrompt(turn: TurnHandle, content: SDKUserMessage["message"]["content"]): Promise<void> {
+    const waited = this.startingTotals !== undefined;
+    await this.readTotals();
+    // The process can die, or the thread close, while this waits. That ended the turn, so its prompt mustn't run.
+    if (turn.done) return;
+    // A stop sent during the wait reached Claude with nothing to stop.
+    if (waited && this.interruptRequested) return this.finish(turn, { status: "interrupted" });
+    this.send(userMessage(content, { uuid: turn.turnId! }));
   }
 
   /**
@@ -1300,7 +1309,13 @@ class ClaudeThread implements Thread {
         if (turn.done || this.current !== turn) throw new SteerRejectedError("The turn has ended; start a new one.");
         const uuid = randomUUID();
         steers.add(uuid);
-        const sent = (async () => this.send(userMessage(await claudeContent(input), { priority: "next", uuid })))();
+        const sent = (async () => {
+          const content = await claudeContent(input);
+          // Never ahead of the prompt it steers.
+          await this.prompting;
+          if (turn.done) throw new SteerRejectedError("The turn has ended; start a new one.");
+          this.send(userMessage(content, { priority: "next", uuid }));
+        })();
         sending.add(sent);
         try {
           await sent;

@@ -99,6 +99,48 @@ test("Claude: usage is left out when a resumed session's starting total can't be
   await engine.close();
 });
 
+/** A resumed thread whose starting total is still being read when its first prompt is ready; `release` answers. */
+async function waitingClaude() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const { sdk, queries } = countingClaude({ usage: async () => { await gate; return { session: { model_usage: {} } }; } });
+  const engine = new ClaudeEngine({ sdk });
+  const thread = await engine.resumeThread("s1", { cwd: "/tmp" });
+  const sent = () => queries[0]!.inputs.map((message) => message.message.content);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+  return { engine, thread, queries, release, sent, settle };
+}
+
+test("Claude: a turn stopped while the starting total is read never reaches Claude", async () => {
+  for (const start of ["run", "compact"] as const) {
+    const { engine, thread, release, sent, settle } = await waitingClaude();
+    const turn = start === "run" ? thread.run("Hi") : thread.compact();
+    await settle();
+    await turn.interrupt();
+    release();
+    assert.equal((await turn.result).status, "interrupted", start);
+    await settle();
+    assert.deepEqual(sent(), [], start);
+    assert.equal((await thread.run("Next").result).status, "completed");
+    assert.deepEqual(sent(), ["Next"]);
+    await engine.close();
+  }
+});
+
+test("Claude: a steer sent while the starting total is read follows its prompt", async () => {
+  const { engine, thread, release, sent, settle } = await waitingClaude();
+  const turn = thread.run("Prompt");
+  await settle();
+  const steered = turn.steer("Steer").then(() => "sent", () => "rejected");
+  await settle();
+  assert.deepEqual(sent(), []);
+  release();
+  await steered;
+  await turn.result;
+  assert.equal(sent()[0], "Prompt");
+  await engine.close();
+});
+
 test("Claude: an interrupted turn has its own usage, and the turn after doesn't count it again", async () => {
   const { sdk, queries, reply } = countingClaude({
     onUser: (message, query) => (JSON.stringify(message).includes("long") ? undefined : reply(query)),

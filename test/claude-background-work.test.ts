@@ -208,6 +208,15 @@ test("work running when the process dies between turns is reported too", async (
   await engine.close();
 });
 
+test("a task that finished just before its process ended is reported as completed", async () => {
+  const { thread, engine, queries, events, ended } = await threadWithWork();
+  queries[0]!.emit({ type: "system", subtype: "task_updated", task_id: "bg-1", patch: { status: "completed" } });
+  await until(() => events.some((event) => event.type === "task.progress"));
+  await thread.close();
+  assert.deepEqual(ended(), [{ threadId: thread.id, turnId: "", type: "task.ended", taskId: "bg-1", status: "completed" }]);
+  await engine.close();
+});
+
 test("closing a thread reports its background work as ended", async () => {
   const { thread, engine, ended } = await threadWithWork();
   await thread.close();

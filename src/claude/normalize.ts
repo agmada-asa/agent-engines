@@ -282,8 +282,13 @@ export class ClaudeNormalizer {
   processEnded(turnId: string): AgentEvent[] {
     this.background = undefined;
     const base = { threadId: this.threadId, turnId };
-    const end = { status: "stopped", summary: "Its Claude Code process ended." };
-    return this.runningTasks().flatMap(({ id }) => this.ended({ ...end, task_id: id }, base));
+    const open = [...this.tasks.keys(), ...this.subagents].filter((id) => !this.endedTasks.has(id) && !this.endedSubagents.has(id));
+    return open.flatMap((id) => {
+      // One can have finished without its closing notification arriving.
+      const status = this.taskInfo.get(id)?.status;
+      const end = status === "completed" || status === "failed" ? { status } : { status: "stopped", summary: "Its Claude Code process ended." };
+      return this.ended({ ...end, task_id: id }, base);
+    });
   }
 
   /** Clears per-turn state. */
