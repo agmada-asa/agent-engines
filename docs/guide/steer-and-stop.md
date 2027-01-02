@@ -103,16 +103,23 @@ if (how === "reopen" && !blockedBy.length) {
 | `new-thread` | The runtime can't change it on a saved thread. Start one with `seed: await thread.export()` |
 | `refused` | The runtime can't do it at all |
 
-`because` names the options that decided it, and `blockedBy` lists the work the change would end. What usually decides it:
+`because` names only the options that decided `how`. Others can differ too and need less, such as a new `model` next to a new `outputSchema`, so pass every change on, not just those. `blockedBy` lists the work the change would end. What usually decides it:
 
 | Option | Codex | Claude | ACP |
 | --- | --- | --- | --- |
 | `model`, `effort`, `mode` | `live` | `live` | `live` when the agent offers the value, otherwise `refused` |
 | `access` | `live` | `live`, or `restart` for `full` and `read-only` | `live` |
 | `outputSchema` | `live` | `restart` | `refused` |
-| `instructions` | `new-thread` | `reopen` | `refused` |
+| `instructions`, `claude.systemPrompt` | `new-thread` | `new-thread` | `refused` |
 | `mcpServers`, `additionalDirectories` | `reopen` | `reopen` | `reopen` if the agent takes them |
 | `cwd` | `new-thread` | `new-thread` | `new-thread` |
+
+Instructions stay with the thread on Codex and Claude. `resumeThread()` and `forkThread()` don't apply new ones, and can't tell that they differ. Claude Code records the system prompt with the first request and keeps it until the conversation is compacted, though on accounts where that isn't switched on yet, new ones do apply. To change the prompt of a saved Claude thread anyway, resume it with the whole prompt in `claude.extra`, which costs the prompt cache and Claude's earlier reasoning:
+
+```ts
+const systemPrompt = { type: "preset", preset: "claude_code", append: "Be brief.", snapshot: false };
+thread = await engine.resumeThread(thread.id, { ...options, claude: { extra: { systemPrompt } } });
+```
 
 ## Opening a thread
 

@@ -14,7 +14,7 @@ What `startThread`, `resumeThread` and `forkThread` take, and what each option b
 | `serviceTier` | Catalogue tier ID, or `null` for the runtime default; overrides `fastMode`, thread and per-turn | Not supported | Not supported |
 | `access` | Approval policy, sandbox and reviewer | Permission mode | Answers permission requests itself where it can |
 | `mode` (`default`, `plan`) | The thread's collaboration mode, set before the turn | Plan permission mode | The session mode named plan |
-| `instructions` | Developer instructions | Appended to Claude Code's system prompt | Not sent |
+| `instructions` ([stay with the thread](/guide/steer-and-stop#changing-a-thread-s-options)) | Developer instructions | Appended to Claude Code's system prompt | Not sent |
 | `mcpServers` | Per-thread `mcp_servers` config | SDK `mcpServers` (also in-process `sdk` servers, and `alwaysLoad`) | `session/new` servers |
 | `env` | Engine-wide only (`CodexEngineOptions.env`) | Per thread | Engine-wide only |
 | `strictModel` | Fails a silent model swap | Same | |
